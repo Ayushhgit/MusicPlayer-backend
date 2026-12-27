@@ -1,15 +1,15 @@
-fastapi
+fastapi>=0.115
 uvicorn[standard]
-yt-dlp
-youtube-search-python
-aiofiles
-pydantic
-sqlalchemy[asyncio]
+sqlalchemy[asyncio]>=2.0
 asyncpg
-python-dotenv
+aiosqlite
+redis>=5
 httpx
-redis
-gtts
-google
+certifi
+python-dotenv
 google-genai
 gTTS
+
+# Left unpinned on purpose: YouTube changes often and old versions stop working.
+# "default" adds the YouTube challenge solver, "deno" the JS runtime it needs.
+yt-dlp[default,deno]

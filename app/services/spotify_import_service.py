@@ -12,20 +12,17 @@ import re
 from typing import Any
 
 import httpx
-import yt_dlp
 
+from app.services.ytdlp_client import run_ytdlp, search_youtube
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
-# yt-dlp options for YouTube search per track
-_SEARCH_OPTS = {
-    "quiet": True,
-    "no_warnings": True,
-    "skip_download": True,
-    "extract_flat": True,
-    "default_search": "ytsearch",
-}
+# YouTube searches to run at once during an import
+_MATCH_CONCURRENCY = 5
+
+# Largest playlist to import. Matching runs at a few songs per second.
+_MAX_TRACKS = 300
 
 _HEADERS = {
     "User-Agent": (
@@ -36,17 +33,16 @@ _HEADERS = {
 }
 
 
-def _is_spotify_url(url: str) -> bool:
-    """Check if a URL is a valid Spotify playlist link."""
-    return bool(re.match(r"https?://(open\.)?spotify\.com/(playlist|album)/\w+", url))
-
-
-def _extract_playlist_id(url: str) -> str:
-    """Extract the playlist/album ID from a Spotify URL."""
-    match = re.search(r"(playlist|album)/([a-zA-Z0-9]+)", url)
+def parse_spotify_url(url: str) -> tuple[str, str]:
+    """Return ("playlist" or "album", ID) for a Spotify link."""
+    match = re.match(
+        r"https?://(?:open\.)?spotify\.com/(?:intl-[a-z-]+/)?(?:embed/)?(playlist|album)/([a-zA-Z0-9]+)",
+        url.strip(),
+        re.I,
+    )
     if not match:
-        raise ValueError("Could not extract playlist ID from URL.")
-    return match.group(2)
+        raise ValueError("That isn't a Spotify playlist or album link")
+    return match.group(1).lower(), match.group(2)
 
 
 # ── Method 1: Official Spotify API (needs Premium) ─────────────────────────
@@ -76,61 +72,49 @@ async def _get_spotify_token(client_id: str, client_secret: str) -> str:
         return token
 
 
-async def _extract_via_api(url: str, token: str) -> dict[str, Any]:
-    """Extract tracks from Spotify Web API (requires Premium)."""
-    playlist_id = _extract_playlist_id(url)
-    headers = {"Authorization": f"Bearer {token}"}
+def _api_track(track: dict[str, Any]) -> dict[str, str]:
+    artist = ", ".join(a.get("name", "") for a in track.get("artists", []))
+    title = track.get("name", "")
+    return {"title": title, "artist": artist, "query": f"{artist} - {title}" if artist else title}
 
-    async with httpx.AsyncClient() as client:
-        res = await client.get(
-            f"https://api.spotify.com/v1/playlists/{playlist_id}",
-            headers=headers,
-            timeout=10.0,
-        )
+
+async def _extract_via_api(kind: str, spotify_id: str, token: str) -> dict[str, Any]:
+    """Extract tracks from the Spotify Web API (requires Premium)."""
+    tracks: list[dict[str, str]] = []
+
+    async with httpx.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=10.0) as client:
+        res = await client.get(f"https://api.spotify.com/v1/{kind}s/{spotify_id}")
         if res.status_code != 200:
             raise ValueError(f"Spotify API Error: {res.status_code} - {res.text}")
-
         data = res.json()
+        page = data.get("tracks") or {}
 
-    playlist_name = data.get("name", "Spotify Import")
-    tracks = []
+        # Results come 50 to 100 at a time; follow the links to the rest.
+        while True:
+            for item in page.get("items", []):
+                track = item.get("track") if kind == "playlist" else item
+                if track and track.get("name"):
+                    tracks.append(_api_track(track))
+            if not page.get("next") or len(tracks) >= _MAX_TRACKS:
+                break
+            res = await client.get(page["next"])
+            if res.status_code != 200:
+                logger.warning("Spotify paging stopped early: %s", res.status_code)
+                break
+            page = res.json()
 
-    for item in data.get("tracks", {}).get("items", []):
-        track = item.get("track")
-        if not track:
-            continue
-
-        title = track.get("name", "")
-        artists = [a.get("name", "") for a in track.get("artists", [])]
-        artist = ", ".join(artists)
-
-        duration_ms = track.get("duration_ms", 0)
-        mins, secs = divmod(duration_ms // 1000, 60)
-        duration = f"{mins}:{secs:02d}"
-
-        images = track.get("album", {}).get("images", [])
-        thumbnail = images[-1]["url"] if images else ""
-
-        tracks.append({
-            "title": title,
-            "artist": artist,
-            "duration": duration,
-            "thumbnail": thumbnail,
-            "query": f"{artist} - {title}" if artist else title,
-        })
-
-    return {"playlist_name": playlist_name, "tracks": tracks}
+    return {"playlist_name": data.get("name") or "Spotify Import", "tracks": tracks}
 
 
 # ── Method 2: Embed page scraping (no auth needed) ─────────────────────────
 
-async def _extract_via_embed(url: str) -> dict[str, Any]:
+async def _extract_via_embed(kind: str, spotify_id: str) -> dict[str, Any]:
     """
     Scrape the public Spotify embed page to extract track data.
-    Works for any public playlist without API keys or Premium.
+    Works for any public playlist or album without API keys or Premium,
+    but Spotify only lists the first 100 tracks there.
     """
-    playlist_id = _extract_playlist_id(url)
-    embed_url = f"https://open.spotify.com/embed/playlist/{playlist_id}"
+    embed_url = f"https://open.spotify.com/embed/{kind}/{spotify_id}"
 
     async with httpx.AsyncClient(follow_redirects=True) as client:
         res = await client.get(embed_url, headers=_HEADERS, timeout=15.0)
@@ -195,19 +179,10 @@ def _parse_next_data(blob: dict) -> dict[str, Any]:
             title = t.get("title", t.get("name", ""))
             subtitle = t.get("subtitle", "")
             artist = subtitle if subtitle else t.get("artist", "")
-            duration_ms = t.get("duration", 0)
-
-            if isinstance(duration_ms, (int, float)) and duration_ms > 1000:
-                mins, secs = divmod(int(duration_ms) // 1000, 60)
-                duration = f"{mins}:{secs:02d}"
-            else:
-                duration = "0:00"
 
             tracks.append({
                 "title": title,
                 "artist": artist,
-                "duration": duration,
-                "thumbnail": "",
                 "query": f"{artist} - {title}" if artist else title,
             })
 
@@ -234,49 +209,29 @@ def _parse_embed_html(html: str) -> list[dict[str, Any]]:
         tracks.append({
             "title": title,
             "artist": artist,
-            "duration": "0:00",
-            "thumbnail": "",
             "query": f"{artist} - {title}",
         })
     return tracks
 
 
-# ── YouTube search ──────────────────────────────────────────────────────────
+# ── YouTube matching ────────────────────────────────────────────────────────
 
-def _search_youtube_for_track(query: str) -> dict[str, Any] | None:
-    """Search YouTube for a single track and return the top result."""
-    search_query = f"ytsearch1:{query}"
-    try:
-        with yt_dlp.YoutubeDL(_SEARCH_OPTS) as ydl:
-            info = ydl.extract_info(search_query, download=False)
+async def _match_tracks(tracks: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Find each track on YouTube, keeping the original order."""
+    slots = asyncio.Semaphore(_MATCH_CONCURRENCY)
 
-        entries = info.get("entries", []) if info else []
-        if not entries or not entries[0]:
-            return None
+    async def match(track: dict[str, Any]) -> dict[str, Any] | None:
+        async with slots:
+            try:
+                results = await run_ytdlp(search_youtube, track["query"], 3)
+            except Exception as exc:
+                logger.warning("Failed to match '%s': %s", track["query"], exc)
+                return None
+        return results[0] if results else None
 
-        item = entries[0]
-        duration_raw = item.get("duration")
-        if isinstance(duration_raw, (int, float)) and duration_raw:
-            mins, secs = divmod(int(duration_raw), 60)
-            duration = f"{mins}:{secs:02d}"
-        else:
-            duration = str(duration_raw) if duration_raw else "N/A"
-
-        thumbnails = item.get("thumbnails", [])
-        thumbnail = thumbnails[-1]["url"] if thumbnails else (
-            f"https://i.ytimg.com/vi/{item.get('id', '')}/hqdefault.jpg"
-        )
-
-        return {
-            "title": item.get("title", "Unknown"),
-            "video_id": item.get("id", item.get("url", "")),
-            "thumbnail": thumbnail,
-            "channel": item.get("channel", item.get("uploader", "Unknown")),
-            "duration": duration,
-        }
-    except Exception as e:
-        logger.warning("YouTube search failed for '%s': %s", query, e)
-        return None
+    matches = await asyncio.gather(*(match(track) for track in tracks))
+    # Two tracks can match the same video; a playlist only holds it once.
+    return list({song["video_id"]: song for song in matches if song}.values())
 
 
 # ── Main entry point ────────────────────────────────────────────────────────
@@ -285,70 +240,42 @@ async def import_spotify_playlist(
     url: str, client_id: str = "", client_secret: str = ""
 ) -> dict[str, Any]:
     """
-    Import a Spotify playlist:
-    1. Try Spotify API (needs Premium dev account)
-    2. Fallback: scrape Spotify embed page (no auth)
+    Import a Spotify playlist or album:
+    1. Try the Spotify API (needs Premium dev account)
+    2. Fallback: scrape the Spotify embed page (no auth)
     3. Search YouTube for each extracted track
     """
-    if not _is_spotify_url(url):
-        raise ValueError("Invalid Spotify playlist URL")
+    kind, spotify_id = parse_spotify_url(url)
+    data: dict[str, Any] | None = None
 
-    loop = asyncio.get_event_loop()
-    spotify_tracks: list[dict[str, Any]] = []
-    playlist_name = "Spotify Import"
-
-    # ── Attempt 1: Official API ──────────────────────────────────────────
     if client_id and client_secret:
-        logger.info("Attempting Spotify API extraction...")
         try:
             token = await _get_spotify_token(client_id, client_secret)
-            api_data = await _extract_via_api(url, token)
-            spotify_tracks = api_data["tracks"]
-            playlist_name = api_data["playlist_name"]
-            logger.info("API: fetched %d tracks from '%s'", len(spotify_tracks), playlist_name)
-        except Exception as e:
-            logger.warning("Spotify API failed: %s", e)
+            data = await _extract_via_api(kind, spotify_id, token)
+        except Exception as exc:
+            logger.warning("Spotify API failed: %s", exc)
 
-    # ── Attempt 2: Embed page scraping ───────────────────────────────────
-    if not spotify_tracks:
-        logger.info("Attempting embed page scraping...")
+    if not data or not data["tracks"]:
         try:
-            embed_data = await _extract_via_embed(url)
-            spotify_tracks = embed_data["tracks"]
-            playlist_name = embed_data.get("playlist_name", playlist_name)
-            logger.info("Embed: fetched %d tracks from '%s'", len(spotify_tracks), playlist_name)
-        except Exception as e:
-            logger.warning("Embed scraping failed: %s", e)
+            data = await _extract_via_embed(kind, spotify_id)
+        except Exception as exc:
+            logger.warning("Embed scraping failed: %s", exc)
 
-    if not spotify_tracks:
+    if not data or not data["tracks"]:
         raise ValueError(
-            "Could not extract tracks from Spotify. "
-            "The playlist might be private or the service is temporarily unavailable."
+            "Could not read tracks from Spotify. "
+            "The playlist might be private, or Spotify is temporarily unavailable."
         )
 
-    # ── Step 2: Search YouTube for each track ────────────────────────────
-    logger.info("Searching YouTube for %d tracks...", len(spotify_tracks))
-    matched_songs = []
-
-    for track in spotify_tracks:
-        try:
-            result = await loop.run_in_executor(
-                None, _search_youtube_for_track, track["query"]
-            )
-            if result:
-                matched_songs.append(result)
-        except Exception as e:
-            logger.warning("Failed to match '%s': %s", track["query"], e)
-            continue
-
-    logger.info(
-        "Matched %d/%d tracks from '%s'",
-        len(matched_songs), len(spotify_tracks), playlist_name,
-    )
+    tracks = data["tracks"][:_MAX_TRACKS]
+    songs = await _match_tracks(tracks)
+    if not songs:
+        raise ValueError("None of those tracks could be found on YouTube.")
+    logger.info("Matched %d/%d tracks from '%s'", len(songs), len(tracks), data["playlist_name"])
 
     return {
-        "playlist_name": playlist_name,
-        "total_tracks": len(spotify_tracks),
-        "matched_tracks": len(matched_songs),
-        "songs": matched_songs,
+        "playlist_name": data["playlist_name"],
+        "total_tracks": len(data["tracks"]),
+        "matched_tracks": len(songs),
+        "songs": songs,
     }

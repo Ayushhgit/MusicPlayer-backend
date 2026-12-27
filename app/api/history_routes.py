@@ -3,150 +3,97 @@ Listening History API routes.
 Tracks play events and provides recently played, most played, and user stats.
 """
 
-from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi import APIRouter, Depends, Query
+from pydantic import BaseModel, Field
+from sqlalchemy import desc, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, func, desc
-from pydantic import BaseModel
-from typing import Optional
 
 from app.database.db import get_session
 from app.database.models import ListeningHistory
-from app.utils.logger import get_logger
-
-logger = get_logger(__name__)
 
 router = APIRouter(prefix="/history", tags=["History"])
 
 
 class PlayEventRequest(BaseModel):
-    video_id: str
-    title: str
-    channel: Optional[str] = "Unknown"
-    thumbnail: Optional[str] = ""
-    duration: Optional[str] = "0:00"
+    video_id: str = Field(pattern=r"^[A-Za-z0-9_-]{11}$")
+    title: str = Field(max_length=500)
+    channel: str | None = Field(default="Unknown", max_length=200)
+    thumbnail: str | None = Field(default="", max_length=1000)
+    duration: str | None = Field(default="0:00", max_length=20)
+
+
+# One row per song: its play count, and its latest play to take details from
+_plays_per_song = (
+    select(
+        func.max(ListeningHistory.id).label("latest_id"),
+        func.count(ListeningHistory.id).label("play_count"),
+    )
+    .group_by(ListeningHistory.video_id)
+    .subquery()
+)
+
+
+def _song(entry: ListeningHistory) -> dict:
+    return {
+        "video_id": entry.video_id,
+        "title": entry.title,
+        "channel": entry.channel,
+        "thumbnail": entry.thumbnail,
+        "duration": entry.duration,
+    }
 
 
 @router.post("")
 async def log_play_event(req: PlayEventRequest, db: AsyncSession = Depends(get_session)):
     """Log a new play event to listening history."""
-    try:
-        entry = ListeningHistory(
-            video_id=req.video_id,
-            title=req.title,
-            channel=req.channel,
-            thumbnail=req.thumbnail,
-            duration=req.duration,
-        )
-        db.add(entry)
-        await db.commit()
-        return {"status": "ok", "message": "Play event logged"}
-    except Exception as e:
-        await db.rollback()
-        logger.error("Failed to log play event: %s", e)
-        raise HTTPException(status_code=500, detail="Could not log play event")
+    db.add(ListeningHistory(**req.model_dump()))
+    await db.commit()
+    return {"status": "ok", "message": "Play event logged"}
 
 
 @router.get("/recent")
 async def get_recently_played(
-    limit: int = Query(default=20, le=50),
-    db: AsyncSession = Depends(get_session)
+    limit: int = Query(default=20, ge=1, le=50),
+    db: AsyncSession = Depends(get_session),
 ):
     """Get the last N unique songs played, most recent first."""
-    try:
-        # Subquery: get the latest play time for each unique video_id
-        sub = (
-            select(
-                ListeningHistory.video_id,
-                func.max(ListeningHistory.played_at).label("latest_play")
-            )
-            .group_by(ListeningHistory.video_id)
-            .subquery()
-        )
-        # Join back to get full metadata
-        stmt = (
-            select(ListeningHistory)
-            .join(sub, (ListeningHistory.video_id == sub.c.video_id) & (ListeningHistory.played_at == sub.c.latest_play))
-            .order_by(desc(sub.c.latest_play))
-            .limit(limit)
-        )
-        result = await db.execute(stmt)
-        songs = result.scalars().all()
-        return {
-            "results": [
-                {
-                    "video_id": s.video_id,
-                    "title": s.title,
-                    "channel": s.channel,
-                    "thumbnail": s.thumbnail,
-                    "duration": s.duration,
-                    "played_at": s.played_at.isoformat() if s.played_at else None,
-                }
-                for s in songs
-            ]
-        }
-    except Exception as e:
-        logger.error("Failed to fetch recently played: %s", e)
-        raise HTTPException(status_code=500, detail="Database failure")
+    entries = await db.scalars(
+        select(ListeningHistory)
+        .join(_plays_per_song, ListeningHistory.id == _plays_per_song.c.latest_id)
+        .order_by(desc(ListeningHistory.id))
+        .limit(limit)
+    )
+    return {"results": [{**_song(e), "played_at": e.played_at.isoformat()} for e in entries]}
 
 
 @router.get("/most-played")
 async def get_most_played(
-    limit: int = Query(default=20, le=50),
-    db: AsyncSession = Depends(get_session)
+    limit: int = Query(default=20, ge=1, le=50),
+    db: AsyncSession = Depends(get_session),
 ):
     """Get top songs by play count."""
-    try:
-        stmt = (
-            select(
-                ListeningHistory.video_id,
-                ListeningHistory.title,
-                ListeningHistory.channel,
-                ListeningHistory.thumbnail,
-                ListeningHistory.duration,
-                func.count(ListeningHistory.id).label("play_count"),
-                func.max(ListeningHistory.played_at).label("last_played"),
-            )
-            .group_by(ListeningHistory.video_id)
-            .order_by(desc("play_count"))
-            .limit(limit)
-        )
-        result = await db.execute(stmt)
-        rows = result.all()
-        return {
-            "results": [
-                {
-                    "video_id": r.video_id,
-                    "title": r.title,
-                    "channel": r.channel,
-                    "thumbnail": r.thumbnail,
-                    "duration": r.duration,
-                    "play_count": r.play_count,
-                    "last_played": r.last_played.isoformat() if r.last_played else None,
-                }
-                for r in rows
-            ]
-        }
-    except Exception as e:
-        logger.error("Failed to fetch most played: %s", e)
-        raise HTTPException(status_code=500, detail="Database failure")
+    rows = await db.execute(
+        select(ListeningHistory, _plays_per_song.c.play_count)
+        .join(_plays_per_song, ListeningHistory.id == _plays_per_song.c.latest_id)
+        .order_by(desc(_plays_per_song.c.play_count), desc(ListeningHistory.id))
+        .limit(limit)
+    )
+    return {
+        "results": [
+            {**_song(entry), "play_count": count, "last_played": entry.played_at.isoformat()}
+            for entry, count in rows
+        ]
+    }
 
 
 @router.get("/stats")
 async def get_user_stats(db: AsyncSession = Depends(get_session)):
     """Get aggregate user listening statistics."""
-    try:
-        total_plays_result = await db.execute(select(func.count(ListeningHistory.id)))
-        total_plays = total_plays_result.scalar() or 0
-
-        unique_songs_result = await db.execute(
-            select(func.count(func.distinct(ListeningHistory.video_id)))
+    row = await db.execute(
+        select(
+            func.count(ListeningHistory.id),
+            func.count(func.distinct(ListeningHistory.video_id)),
         )
-        unique_songs = unique_songs_result.scalar() or 0
-
-        return {
-            "total_plays": total_plays,
-            "unique_songs": unique_songs,
-        }
-    except Exception as e:
-        logger.error("Failed to get stats: %s", e)
-        raise HTTPException(status_code=500, detail="Failed to get stats")
+    )
+    total_plays, unique_songs = row.one()
+    return {"total_plays": total_plays, "unique_songs": unique_songs}

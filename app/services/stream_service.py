@@ -1,137 +1,149 @@
 """
 Stream service.
-Orchestrates the streaming flow:
-  1. Check local cache → serve from disk.
-  2. Otherwise extract direct audio URL via yt-dlp → return URL immediately.
-  3. Trigger background download for future cache.
+Finds something playable for a video: a recently resolved URL, or a fresh one from
+yt-dlp. Audio itself is never stored on the server.
 """
 
 import asyncio
+import json
+import time
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
-import yt_dlp
+import httpx
 
-from app.services.cache_service import get_local_path
+from app.services.redis_service import delete_cache, get_cache, set_cache
+from app.services.ytdlp_client import extract_audio, run_ytdlp
+from app.utils.config import YTDLP_PROXY
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
+_DEFAULT_TTL = 3000
+_MAX_TTL = 5 * 3600
+
+# Extractions in progress. Concurrent requests for one song share the result.
+_in_flight: dict[str, asyncio.Task] = {}
+
+# Limits how much background warming competes with songs being played now
+_warm_slots = asyncio.Semaphore(2)
+
+
+class StreamUnavailable(Exception):
+    """Raised when no audio could be found for a video."""
+
+
+def _cache_key(video_id: str) -> str:
+    return f"audio:{video_id}"
+
+
+def url_ttl(url: str) -> int:
+    """How long to cache a stream URL, based on the expiry YouTube puts in it."""
+    try:
+        expires_at = int(parse_qs(urlparse(url).query)["expire"][0])
+    except (KeyError, ValueError):
+        return _DEFAULT_TTL
+    # Leave ten minutes of slack so a URL doesn't die partway through a song.
+    return max(60, min(int(expires_at - time.time()) - 600, _MAX_TTL))
+
+
+async def _extract_and_cache(video_id: str) -> dict[str, Any]:
+    try:
+        audio = await run_ytdlp(extract_audio, video_id)
+    except Exception as exc:
+        logger.error("Failed to extract audio for %s: %s", video_id, exc)
+        if "not a bot" in str(exc):
+            raise StreamUnavailable("YouTube is blocking this server") from exc
+        raise StreamUnavailable(f"Could not extract audio for video {video_id}") from exc
+    await set_cache(_cache_key(video_id), json.dumps(audio), expire=url_ttl(audio["url"]))
+    logger.info("Stream URL extracted and cached for %s", video_id)
+    return audio
+
+
+async def _resolve(video_id: str) -> tuple[str, dict[str, Any]]:
+    """Return (source, audio info) for a video."""
+    cached = await get_cache(_cache_key(video_id))
+    if cached:
+        return "redis", json.loads(cached)
+
+    task = _in_flight.get(video_id)
+    if task is None:
+        task = asyncio.create_task(_extract_and_cache(video_id))
+        _in_flight[video_id] = task
+        task.add_done_callback(lambda _: _in_flight.pop(video_id, None))
+    # Shielded so one client hanging up doesn't cancel it for the others.
+    return "youtube", await asyncio.shield(task)
+
 
 async def get_stream_info(video_id: str) -> dict[str, Any]:
     """
-    Get the streaming information for a video.
+    Get a playable URL for a video.
 
-    Returns a dict with:
-      - source: "local", "redis", or "youtube"
-      - url: the URL to play the audio from
-      - title: the song title
-
-    Args:
-        video_id: YouTube video ID.
-
-    Returns:
-        Stream info dictionary.
+    Returns `source` ("redis" or "youtube"), `url` and `title`.
     """
-    # 1. Check local cache (SQLite + physical file)
-    local_url = await get_local_path(video_id)
-    if local_url:
-        logger.info("Serving from local cache: %s", video_id)
-        return {"source": "local", "url": local_url, "title": ""}
-
-    # 2. Check Redis pre-warmed cache
-    from app.services.redis_service import get_cache, set_cache, get_redis_client
-    redis_key = f"stream:{video_id}"
-    cached_url = await get_cache(redis_key)
-    if cached_url:
-        logger.info("Serving from Redis cache for: %s", video_id)
-        return {"source": "redis", "url": cached_url, "title": ""}
-
-    # 3. Fallback: Extract direct audio URL from YouTube (synchronized with lock)
-    logger.info("Cache miss for %s. Attempting fallback extraction.", video_id)
-    
-    # Try to acquire an extraction lock to prevent 10 users requesting yt-dlp at once
-    r_client = await get_redis_client()
-    lock_key = f"lock:stream:{video_id}"
-    lock_acquired = False
-    
-    if r_client:
-        lock_acquired = await r_client.setnx(lock_key, "1")
-        if lock_acquired:
-            await r_client.expire(lock_key, 60) # Lock for 60 seconds
-        else:
-            # Another worker is extracting. We can poll for a few seconds.
-            logger.info("Waiting for another worker to extract %s...", video_id)
-            for _ in range(30): # Wait up to 15 seconds
-                await asyncio.sleep(0.5)
-                cached_url = await get_cache(redis_key)
-                if cached_url:
-                    logger.info("Serving from newly populated Redis cache for: %s", video_id)
-                    return {"source": "redis", "url": cached_url, "title": ""}
-            # If still nothing, proceed to extract anyway for this request to not fail entirely
-    
-    try:
-        from app.workers.pre_warming_worker import extract_audio_url
-        
-        loop = asyncio.get_event_loop()
-        audio_url = await loop.run_in_executor(None, extract_audio_url, video_id)
-        
-        if not audio_url:
-            raise ValueError(f"No suitable audio stream found for video {video_id}")
-            
-        # Save to Redis for next time
-        await set_cache(redis_key, audio_url, expire=3000)
-        
-        logger.info("Stream URL extracted and cached for %s", video_id)
-        return {"source": "youtube", "url": audio_url, "title": "Unknown"}
-        
-    except Exception as exc:
-        logger.error("Failed to extract info for %s: %s", video_id, exc)
-        raise ValueError(f"Could not extract audio for video {video_id}") from exc
-    finally:
-        # Cleanup lock if we held it
-        if lock_acquired and r_client:
-            await r_client.delete(lock_key)
+    source, audio = await _resolve(video_id)
+    return {"source": source, "url": audio["url"], "title": audio["title"]}
 
 
-async def _extract_info(video_id: str) -> dict:
-    """Extract video info without downloading (runs in executor)."""
-    url = f"https://www.youtube.com/watch?v={video_id}"
-    opts = {
-        "format": "bestaudio/best",
-        "quiet": True,
-        "no_warnings": True,
-        "skip_download": True,
-    }
+async def open_audio(video_id: str, range_header: str | None) -> httpx.Response:
+    """
+    Open the upstream audio for proxying. The caller must close the response
+    with `close_audio`.
+    """
+    # A Range is always sent: without one YouTube throttles to about 32 KB/s.
+    headers = {"Range": range_header or "bytes=0-", "Accept-Encoding": "identity"}
 
-    loop = asyncio.get_event_loop()
+    for attempt in range(2):
+        _, audio = await _resolve(video_id)
+        client = httpx.AsyncClient(
+            timeout=httpx.Timeout(20, read=60),
+            follow_redirects=True,
+            proxy=YTDLP_PROXY or None,
+        )
+        try:
+            response = await client.send(
+                client.build_request("GET", audio["url"], headers=headers), stream=True
+            )
+        except BaseException as exc:
+            await client.aclose()
+            if isinstance(exc, httpx.HTTPError):
+                raise StreamUnavailable("Could not reach the audio source") from exc
+            raise
+        response.extensions["owner"] = client
+        if response.status_code < 400 or response.status_code == 416:
+            return response
 
-    def _extract():
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            return ydl.extract_info(url, download=False)
+        logger.warning("Upstream returned %d for %s", response.status_code, video_id)
+        await close_audio(response)
+        # The URL has gone stale. Forget it and try once with a new one.
+        await delete_cache(_cache_key(video_id))
 
-    return await loop.run_in_executor(None, _extract)
+    raise StreamUnavailable("The audio source refused the request")
 
 
-def _pick_best_audio_url(info: dict) -> str | None:
-    """Pick the best audio URL from extracted info."""
-    # Direct URL on the info dict (when format already resolved)
-    if info.get("url"):
-        return info["url"]
+async def close_audio(response: httpx.Response) -> None:
+    """Close a response from `open_audio` along with its client."""
+    await response.aclose()
+    await response.extensions["owner"].aclose()
 
-    # Search through formats for audio-only streams
-    formats = info.get("formats", [])
-    audio_formats = [
-        f for f in formats
-        if f.get("acodec") != "none" and f.get("vcodec") in ("none", None)
-    ]
 
-    if audio_formats:
-        # Pick highest bitrate audio
-        best = max(audio_formats, key=lambda f: f.get("abr", 0) or 0)
-        return best.get("url")
+async def forget_stream(video_id: str) -> None:
+    """Drop the cached URL for a video."""
+    await delete_cache(_cache_key(video_id))
 
-    # Fallback: any format with a URL
-    if formats:
-        return formats[-1].get("url")
 
-    return None
+async def is_warm(video_id: str) -> bool:
+    return await get_cache(_cache_key(video_id)) is not None
+
+
+async def warm_streams(video_ids: list[str]) -> None:
+    """Resolve stream URLs ahead of time, a couple at a time."""
+
+    async def warm(video_id: str) -> None:
+        async with _warm_slots:
+            try:
+                await _resolve(video_id)
+            except StreamUnavailable:
+                pass  # already logged
+
+    await asyncio.gather(*(warm(video_id) for video_id in video_ids))

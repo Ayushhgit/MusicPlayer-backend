@@ -3,14 +3,14 @@ Search API routes.
 Provides /search, /search/suggestions, and /trending endpoints.
 """
 
-import asyncio
-import json
+from datetime import date
 
 from fastapi import APIRouter, HTTPException, Query
 
-from app.services.youtube_service import search_videos
-from app.services.redis_service import get_cache, set_cache
+from app.services.stream_service import warm_streams
+from app.services.youtube_service import get_suggestions, search_videos
 from app.utils.logger import get_logger
+from app.utils.tasks import spawn
 
 logger = get_logger(__name__)
 
@@ -18,70 +18,36 @@ router = APIRouter(tags=["Search"])
 
 
 @router.get("/search")
-async def search(q: str = Query(..., min_length=1, description="Search query")):
+async def search(q: str = Query(..., min_length=1, max_length=200, description="Search query")):
     """
     Search YouTube for songs.
-    Returns up to 10 results with full metadata.
-    Triggers background pre-warming for top 2 results.
+    Resolves the top 2 results in the background so they start faster.
     """
     try:
         results = await search_videos(q)
-
-        # Trigger background pre-warming for top 2
-        from app.workers.pre_warming_worker import prewarm
-        video_ids = [r["video_id"] for r in results if "video_id" in r]
-
-        async def prewarm_top2(v_ids):
-            top2 = v_ids[:2]
-            await prewarm(top2)
-
-        asyncio.create_task(prewarm_top2(video_ids))
-
-        return {"results": results}
     except Exception as exc:
         logger.error("Search endpoint error: %s", exc)
-        raise HTTPException(status_code=500, detail="Search failed. Please try again.")
+        raise HTTPException(status_code=502, detail="Search failed. Please try again.")
+
+    spawn(warm_streams([song["video_id"] for song in results[:2]]))
+    return {"results": results}
 
 
 @router.get("/search/suggestions")
-async def search_suggestions(q: str = Query(..., min_length=1)):
-    """
-    Return quick search suggestions based on partial query.
-    Uses YouTube search but returns only titles for autocomplete.
-    """
+async def search_suggestions(q: str = Query(..., min_length=1, max_length=200)):
+    """Return autocomplete suggestions for a partial query."""
     try:
-        cache_key = f"suggest:{q}"
-        cached = await get_cache(cache_key)
-        if cached:
-            return {"suggestions": json.loads(cached)}
-
-        results = await search_videos(q)
-        suggestions = [r["title"] for r in results[:5]]
-
-        await set_cache(cache_key, json.dumps(suggestions), expire=1800)
-        return {"suggestions": suggestions}
+        return {"suggestions": await get_suggestions(q)}
     except Exception as exc:
-        logger.error("Suggestions error: %s", exc)
+        logger.warning("Suggestions error: %s", exc)
         return {"suggestions": []}
 
 
 @router.get("/trending")
 async def get_trending():
-    """
-    Get trending music from YouTube.
-    Cached for 30 minutes to avoid excessive YouTube requests.
-    """
+    """Get popular music for the current year."""
     try:
-        cache_key = "trending:music"
-        cached = await get_cache(cache_key)
-        if cached:
-            return {"results": json.loads(cached)}
-
-        # Search for currently trending/popular music
-        results = await search_videos("trending music 2025")
-
-        await set_cache(cache_key, json.dumps(results), expire=1800)
-        return {"results": results}
+        return {"results": await search_videos(f"trending songs {date.today().year} official video")}
     except Exception as exc:
         logger.error("Trending endpoint error: %s", exc)
-        raise HTTPException(status_code=500, detail="Could not fetch trending")
+        raise HTTPException(status_code=502, detail="Could not fetch trending")

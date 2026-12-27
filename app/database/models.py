@@ -1,6 +1,6 @@
 """
 ORM models for the Auralux music streaming backend.
-Covers: song cache, liked songs, custom playlists, listening history.
+Covers: liked songs, custom playlists, listening history.
 """
 
 from datetime import datetime, timezone
@@ -9,24 +9,6 @@ from sqlalchemy import DateTime, String, Integer, Text, Float
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.database.db import Base
-
-
-class Song(Base):
-    """Represents a cached song downloaded from YouTube."""
-
-    __tablename__ = "songs"
-
-    video_id: Mapped[str] = mapped_column(String(20), primary_key=True, index=True)
-    title: Mapped[str] = mapped_column(String(500), nullable=False)
-    file_path: Mapped[str] = mapped_column(String(1000), nullable=False)
-    downloaded_at: Mapped[datetime] = mapped_column(
-        DateTime(timezone=True),
-        default=lambda: datetime.now(timezone.utc),
-        nullable=False,
-    )
-
-    def __repr__(self) -> str:
-        return f"<Song video_id={self.video_id!r} title={self.title!r}>"
 
 
 class Playlist(Base):
