@@ -1,12 +1,28 @@
 import { getJson, HttpError } from "./http.js";
 
-const MODEL = "gemini-2.5-flash";
+// The second is for when the first is overloaded or out of free requests.
+const MODELS = ["gemini-2.5-flash", "gemini-flash-lite-latest"];
 const MAX_SPEECH = 180; // characters Google's speech service takes at once
 
-async function askGemini(env, prompt, config = {}) {
-  const data = await getJson(`https://generativelanguage.googleapis.com/v1beta/models/${MODEL}:generateContent`, {
+export async function askGemini(env, prompt, config = {}) {
+  let failure;
+  for (const model of MODELS) {
+    try {
+      const reply = await askModel(model, env, prompt, config);
+      if (reply) return reply;
+      failure = new Error(`${model} gave an empty answer`);
+    } catch (error) {
+      failure = error;
+    }
+    console.error(`${model}:`, failure.message);
+  }
+  throw failure;
+}
+
+async function askModel(model, env, prompt, config) {
+  const data = await getJson(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: "POST",
-    timeout: 30000,
+    timeout: 12000,
     headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
     body: JSON.stringify({
       contents: [{ parts: [{ text: prompt }] }],
@@ -22,11 +38,13 @@ const describe = (song) =>
 
 /** Songs that follow on from the given ones, as "Artist - Title". */
 export async function recommend(env, songs, count) {
-  const prompt = `You are an expert music curator. The user recently listened to these songs:
+  const prompt = `You are an expert music curator. The user listened to these songs, most recent first:
 ${songs.map((song) => `- ${describe(song)}`).join("\n")}
 
-Recommend ${count} other songs that would follow well in a queue, matching their vibe, genre, language and tempo.
-Do not recommend songs from the list above, and use each artist at most twice.
+Recommend ${count} other songs that would follow well in a queue. The most recent songs matter most: match their
+genre, language, vibe and tempo first. If the list mixes styles, include the older ones less.
+Only name real, released songs you are sure exist. Do not recommend songs from the list above, and use each
+artist at most twice.
 Format each one as "Artist - Title".`;
   try {
     const reply = await askGemini(env, prompt, {

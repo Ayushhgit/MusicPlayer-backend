@@ -3,7 +3,8 @@ import { test } from "node:test";
 
 import { splitSpeech } from "../src/ai.js";
 import { toSong } from "../src/library.js";
-import { cleanTitle, parseDuration, parseLrc, pickBest, splitTitle } from "../src/lyrics.js";
+import { cleanTitle, parseDuration, parseLrc, pickBest, searchesFor, splitTitle } from "../src/lyrics.js";
+import { romanize } from "../src/romanize.js";
 import { parseEmbed, parseSpotifyUrl } from "../src/spotify.js";
 
 test("cleans up video titles", () => {
@@ -28,10 +29,29 @@ test("prefers synced lyrics of the right length", () => {
   const otherCut = { syncedLyrics: "x", duration: 300 };
   const plain = { plainLyrics: "x", duration: 200 };
   assert.equal(pickBest([plain, otherCut, synced], 201), synced);
-  assert.equal(pickBest([plain, otherCut], 201), otherCut);
+  assert.equal(pickBest([otherCut, plain], 201), plain); // timings from another cut are no use
   assert.equal(pickBest([{ duration: 200 }], 200), null);
   assert.equal(parseDuration("1:02:03"), 3723);
   assert.equal(parseDuration("junk"), 0);
+});
+
+test("finds the song in messy titles", () => {
+  const first = (title, channel) => searchesFor(title, channel)[0];
+  assert.deepEqual(first("Raga x Seedhe Maut - Kuch Mat Kar (Video) | Prod. by Hashbas", "RAGA"), { track_name: "Kuch Mat Kar", artist_name: "Raga" });
+  assert.equal(cleanTitle("4K Remastered - Chaiyya Chaiyya | Shahrukh Khan"), "Chaiyya Chaiyya");
+  assert.equal(cleanTitle("Arabic Kuthu - Video Song | Beast"), "Arabic Kuthu");
+  assert.ok(searchesFor("Tum Hi Ho | Arijit Singh | Aashiqui 2", "T-Series").some((s) => s.q === "Tum Hi Ho"));
+  assert.ok(searchesFor("Apna Bana Le - Bhediya | Varun", "Zee Music").some((s) => s.q === "Apna Bana Le"));
+});
+
+test("writes other scripts in English letters", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json([[[null, null, null, "main ghar\nnāṉ"]]]));
+  assert.deepEqual(await romanize({}, ["मैं घर", "hello", "நான்", "मैं घर"]), ["main ghar", "hello", "nan", "main ghar"]);
+  assert.deepEqual(await romanize({}, ["only English – ok ♪"]), ["only English – ok ♪"]);
+  assert.equal(fetch.mock.callCount(), 1);
+  // Never shift the words: with the wrong number of lines, keep the original.
+  assert.deepEqual(await romanize({}, ["मैं"]), ["मैं"]);
 });
 
 test("understands Spotify links and pages", () => {

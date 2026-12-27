@@ -1,7 +1,8 @@
 import { djClip, recommend } from "./ai.js";
 import { HttpError } from "./http.js";
 import * as library from "./library.js";
-import { findLyrics, NO_LYRICS } from "./lyrics.js";
+import { findLyrics } from "./lyrics.js";
+import { romanizeLyrics } from "./romanize.js";
 import { readSpotify } from "./spotify.js";
 import { YOUTUBE_CLIENTS } from "./youtube.js";
 
@@ -21,12 +22,10 @@ const limitOf = (params, fallback) => Math.min(Math.max(parseInt(params.get("lim
 const ROUTES = [
   ["GET", "/youtube-clients", () => YOUTUBE_CLIENTS],
 
-  ["GET", "/lyrics", ({ params }) =>
-    findLyrics(required(params, "title", 500), params.get("artist") ?? "", params.get("duration") ?? "").catch(
-      (error) => {
-        console.error("Lyrics failed:", error.message);
-        return NO_LYRICS;
-      }
+  ["GET", "/lyrics", async ({ env, params }) =>
+    romanizeLyrics(
+      env,
+      await findLyrics(required(params, "title", 500), params.get("artist") ?? "", params.get("duration") ?? "")
     )],
 
   ["GET", "/playlist", async ({ db }) => ({ results: await library.liked(db) })],
