@@ -3,7 +3,9 @@ import { test } from "node:test";
 
 import { recommend, recommendPrompt, splitSpeech } from "../src/ai.js";
 import { toSong } from "../src/library.js";
-import { cleanTitle, parseDuration, parseLrc, pickBest, searchesFor, splitTitle } from "../src/lyrics.js";
+import {
+  cleanTitle, findLyrics, parseDuration, parseLrc, pickBest, searchesFor, splitTitle,
+} from "../src/lyrics.js";
 import { romanize } from "../src/romanize.js";
 import { formatDuration, searchSongs } from "../src/search.js";
 import worker from "../src/index.js";
@@ -31,11 +33,71 @@ test("prefers synced lyrics of the right length", () => {
   const synced = { syncedLyrics: "x", duration: 200 };
   const otherCut = { syncedLyrics: "x", duration: 300 };
   const plain = { plainLyrics: "x", duration: 200 };
-  assert.equal(pickBest([plain, otherCut, synced], 201), synced);
-  assert.equal(pickBest([otherCut, plain], 201), plain); // timings from another cut are no use
+  assert.deepEqual(pickBest([plain, otherCut, synced], 201), { item: synced, synced: true, sure: true });
+  // Timings from another cut only go to apps where the listener can move them.
+  assert.deepEqual(pickBest([otherCut, plain], 201), { item: plain, synced: false, sure: false });
+  assert.deepEqual(pickBest([otherCut, plain], 201, { far: true }), { item: otherCut, synced: true, sure: false });
+  assert.equal(pickBest([{ syncedLyrics: "x", duration: 206 }], 200).sure, false);
+  assert.equal(pickBest([synced], 0).sure, false); // the length isn't known
   assert.equal(pickBest([{ duration: 200 }], 200), null);
   assert.equal(parseDuration("1:02:03"), 3723);
   assert.equal(parseDuration("junk"), 0);
+});
+
+/** Lyrics with five different lines, the first after `start` seconds. */
+const timed = (duration, start, id = `${duration}:${start}`) => ({
+  id, duration, trackName: "Colors", artistName: "Black Pumas", plainLyrics: "plain",
+  syncedLyrics: ["one", "two", "three", "four", "five"]
+    .map((word, i) => `[00:${(start + i * 5).toFixed(2).padStart(5, "0")}]line ${word}`)
+    .join("\n"),
+});
+
+test("picks the timing that fits", () => {
+  // Most entries of this length agree, so the odd one out is wrong.
+  const odd = timed(200, 9);
+  const usual = timed(201, 12);
+  assert.equal(pickBest([odd, usual, timed(201.5, 12.1)], 200).item, usual);
+
+  // A video with an intro: entries of its length, some with the studio version's times.
+  const studio = timed(180, 10);
+  const copy = timed(200, 10);
+  const own = timed(201, 15);
+  const video = { video: true };
+  assert.deepEqual(pickBest([copy, studio], 200, video), { item: copy, synced: true, sure: false });
+  assert.deepEqual(pickBest([copy, studio], 200), { item: copy, synced: true, sure: true });
+  assert.deepEqual(pickBest([copy, timed(200, 10, "again"), studio, own], 200, video), { item: own, synced: true, sure: true });
+});
+
+test("copes when the lyrics site is busy", async (t) => {
+  t.mock.method(console, "error", () => {});
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const busy = () => new Response("", { status: 429 });
+  const answers = [];
+  const fetch = t.mock.method(globalThis, "fetch", async () => answers.shift()?.() ?? busy());
+  const find = async (...args) => {
+    const result = findLyrics("Black Pumas - Colors (Official Music Video)", "Black Pumas", "3:20", ...args);
+    result.catch(() => {});
+    for (let i = 0; i < 20; i++) {
+      await new Promise((resolve) => setImmediate(resolve));
+      t.mock.timers.tick(1000);
+    }
+    return result;
+  };
+
+  answers.push(busy, () => Response.json([timed(200, 10), timed(180, 10)]));
+  const lyrics = await find();
+  assert.deepEqual([lyrics.synced, lyrics.sure, lyrics.lines.length], [true, false, 5]);
+  assert.equal(fetch.mock.callCount(), 2);
+
+  await assert.rejects(find(), { status: 503 }); // not "no lyrics"
+  assert.equal(fetch.mock.callCount(), 4); // and it stopped asking
+
+  const other = () => Response.json([timed(180, 10)]);
+  answers.push(other, other, other, other);
+  assert.equal((await find()).synced, false);
+  answers.length = 0;
+  answers.push(other, other, other, other);
+  assert.deepEqual((await find({ far: true })).lines[0], { time: 10, text: "line one" });
 });
 
 test("finds the song in messy titles", () => {

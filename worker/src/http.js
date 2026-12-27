@@ -11,7 +11,10 @@ export async function getJson(url, { timeout = 10000, ...options } = {}) {
   const response = await fetch(url, { ...options, signal: AbortSignal.timeout(timeout) });
   if (!response.ok) {
     await response.body?.cancel();
-    throw new Error(`${new URL(url).hostname} returned ${response.status}`);
+    const error = new Error(`${new URL(url).hostname} returned ${response.status}`);
+    error.status = response.status;
+    error.retryAfter = Number(response.headers.get("retry-after")) || 0; // seconds
+    throw error;
   }
   return response.json();
 }

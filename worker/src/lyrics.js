@@ -1,6 +1,6 @@
-import { getJson } from "./http.js";
+import { getJson, HttpError } from "./http.js";
 
-const NO_LYRICS = { synced: false, lines: [], plain: "" };
+const NO_LYRICS = { synced: false, sure: false, lines: [], plain: "" };
 
 const NOISE =
   "official|video|audio|lyrics?|visuali[sz]er|remaster(?:ed)?|hd|hq|4k|8k|uhd|m/?v|mv|" +
@@ -76,7 +76,8 @@ const wordsOf = (text) =>
     .toLowerCase()
     .match(/[\p{L}\p{N}]+/gu) ?? [];
 
-const IN_STEP = 8; // seconds two versions can differ and still share timings
+const CLOSE = 2.5; // seconds between lengths that are the same, give or take rounding
+const IN_STEP = 8; // seconds two versions can differ and still roughly share timings
 
 const difference = (item, duration) => (duration ? Math.abs((item.duration || 0) - duration) : 0);
 
@@ -90,15 +91,78 @@ function isSameSong(item, videoWords, duration) {
   );
 }
 
-/** Prefer synced lyrics that fit the song's length, then whatever is closest. */
-export function pickBest(results, duration) {
-  const rank = (item) => {
-    const apart = difference(item, duration);
-    return (item.syncedLyrics && apart <= IN_STEP ? 0 : 10000) + Math.min(apart, 9999);
-  };
-  return results
+/** When each line that is sung only once starts, for comparing versions. Simpler and faster than parseLrc. */
+function timesOf(item) {
+  const times = new Map();
+  const repeated = new Set();
+  for (const [, minutes, seconds, text] of item.syncedLyrics.matchAll(/\[(\d+):([\d.]+)\]([^[\n]+)/g)) {
+    const words = text.toLowerCase().replace(/[\s.,!?'’"()-]+/g, "");
+    if (!words) continue;
+    if (times.has(words)) repeated.add(words);
+    times.set(words, minutes * 60 + Number(seconds));
+  }
+  repeated.forEach((words) => times.delete(words));
+  return times;
+}
+
+/** How many seconds later `b` has the same lines, or null if it isn't the same all along. */
+export function shiftBetween(a, b) {
+  const shifts = [];
+  for (const [words, time] of a) if (b.has(words)) shifts.push(b.get(words) - time);
+  if (shifts.length < 4) return null;
+  shifts.sort((x, y) => x - y);
+  const middle = shifts[shifts.length >> 1];
+  const steady = shifts.filter((shift) => Math.abs(shift - middle) <= 0.7).length;
+  return steady >= shifts.length * 0.7 ? middle : null;
+}
+
+const SAME_TIMING = 0.6;
+
+/** The item whose timing most of the others share. `items` come best first. */
+function mostAgreed(items, times) {
+  const agreeing = (item) =>
+    items.filter((other) => {
+      const shift = other === item ? null : shiftBetween(times(item), times(other));
+      return shift !== null && Math.abs(shift) <= SAME_TIMING;
+    }).length;
+  return items.map((item) => [agreeing(item), item]).reduce((best, next) => (next[0] > best[0] ? next : best))[1];
+}
+
+/**
+ * The best lyrics for a song of `duration` seconds: { item, synced, sure }, or null.
+ *
+ * People often copy the timing of the studio version to an entry with the length of the
+ * music video, which may start with an intro. So for a `video`, an entry that is timed
+ * differently from versions of another length is best, and one timed the same isn't sure.
+ * With `far`, lines from a version of another length are given too, never as sure.
+ */
+export function pickBest(results, duration, { video = false, far = false } = {}) {
+  const apart = (item) => difference(item, duration);
+  const usable = results
     .filter((r) => r.syncedLyrics || r.plainLyrics)
-    .reduce((best, item) => (best && rank(best) <= rank(item) ? best : item), null);
+    .sort((a, b) => apart(a) - apart(b));
+  if (!usable.length) return null;
+
+  const known = new Map();
+  const times = (item) => {
+    if (!known.has(item)) known.set(item, timesOf(item));
+    return known.get(item);
+  };
+  const timed = usable.filter((r) => r.syncedLyrics);
+  // Few enough to compare within the time a free Worker gets.
+  const close = timed.filter((item) => apart(item) <= CLOSE).slice(0, 6);
+  const others = timed.filter((item) => apart(item) > IN_STEP).slice(0, 3);
+
+  if (close.length) {
+    const shiftsOf = (item) => others.map((other) => shiftBetween(times(other), times(item))).filter((s) => s !== null);
+    const copied = (item) => shiftsOf(item).some((shift) => Math.abs(shift) <= SAME_TIMING);
+    const own = video ? close.filter((item) => shiftsOf(item).some((shift) => Math.abs(shift) >= 1) && !copied(item)) : [];
+    const item = mostAgreed(own.length ? own : close, times);
+    return { item, synced: true, sure: duration > 0 && !(video && copied(item)) };
+  }
+  if (timed.length && apart(timed[0]) <= IN_STEP) return { item: timed[0], synced: true, sure: false };
+  if (timed.length && far) return { item: mostAgreed(timed.slice(0, 6), times), synced: true, sure: false };
+  return { item: usable[0], synced: false, sure: false };
 }
 
 /** Searches to try, from most to least specific. */
@@ -114,33 +178,52 @@ export function searchesFor(title, channel) {
   return [...new Map(searches.map((s) => [JSON.stringify(s), s])).values()];
 }
 
+const isVideo = (title) => /\b(?:video|m\/?v)\b/i.test(title) && !/\blyrics?\b|\bvisuali[sz]er\b/i.test(title);
+
+/** Ask LRCLIB. It refuses bursts, so wait a moment and try once more when it does. */
+async function searchLrclib(params) {
+  const ask = () =>
+    getJson(`https://lrclib.net/api/search?${new URLSearchParams(params)}`, { headers: { "user-agent": "Ayrax/1.0" } });
+  try {
+    return await ask();
+  } catch (error) {
+    if (error.status !== 429 || error.retryAfter > 3) throw error;
+    await new Promise((resolve) => setTimeout(resolve, (error.retryAfter || 1) * 1000));
+    return ask();
+  }
+}
+
 /**
- * Lyrics as { synced, lines, plain }. Lines from a version of another length would
- * run out of step, so those come as plain text.
+ * Lyrics as { synced, sure, lines, plain }. When not `sure`, the lines may all be early or
+ * late by the same amount, which the listener can correct in the app. `far` allows lines
+ * from versions of quite another length, for apps that can do that; others get plain text.
  */
-export async function findLyrics(title, channel, duration) {
+export async function findLyrics(title, channel, duration, { far = false } = {}) {
   const seconds = parseDuration(duration);
   const videoWords = new Set(wordsOf(`${title} ${cleanArtist(channel)}`));
-  const searches = searchesFor(title, channel);
-  const found = [];
+  const found = new Map(); // by LRCLIB's id, since searches overlap
+  let failure = null;
 
-  for (const params of searches) {
+  for (const params of searchesFor(title, channel)) {
     try {
-      const results = await getJson(`https://lrclib.net/api/search?${new URLSearchParams(params)}`, {
-        headers: { "user-agent": "Ayrax/1.0" },
-      });
-      if (Array.isArray(results)) found.push(...results.filter((item) => isSameSong(item, videoWords, seconds)));
+      const results = await searchLrclib(params);
+      if (!Array.isArray(results)) continue;
+      results.filter((item) => isSameSong(item, videoWords, seconds)).forEach((item) => found.set(item.id ?? item, item));
     } catch (error) {
       console.error("Lyrics search failed:", error.message);
+      failure = error;
+      if (error.status === 429) break; // asking on would only make it worse
     }
-    const best = pickBest(found, seconds);
-    if (best?.syncedLyrics && difference(best, seconds) <= IN_STEP) break;
+    if ([...found.values()].some((item) => item.syncedLyrics && difference(item, seconds) <= CLOSE)) break;
   }
 
-  const best = pickBest(found, seconds);
-  if (!best) return NO_LYRICS;
-  const lines = parseLrc(best.syncedLyrics ?? "");
-  const plain = best.plainLyrics || lines.map((line) => line.text).join("\n");
-  const synced = lines.length > 0 && difference(best, seconds) <= IN_STEP;
-  return { synced, lines: synced ? lines : [], plain };
+  const best = pickBest([...found.values()], seconds, { video: isVideo(title), far });
+  if (!best) {
+    // Not the same as a song without lyrics: the app tries again, or uses what it has.
+    if (failure) throw new HttpError(503, "The lyrics site didn't answer. Try again in a moment.");
+    return NO_LYRICS;
+  }
+  const lines = best.synced ? parseLrc(best.item.syncedLyrics) : [];
+  const plain = best.item.plainLyrics || parseLrc(best.item.syncedLyrics ?? "").map((line) => line.text).join("\n");
+  return { synced: lines.length > 0, sure: best.sure && lines.length > 0, lines, plain };
 }

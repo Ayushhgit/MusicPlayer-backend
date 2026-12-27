@@ -28,7 +28,9 @@ const ROUTES = [
   ["GET", "/lyrics", async ({ env, params }) =>
     romanizeLyrics(
       env,
-      await findLyrics(required(params, "title", 500), params.get("artist") ?? "", params.get("duration") ?? "")
+      await findLyrics(required(params, "title", 500), params.get("artist") ?? "", params.get("duration") ?? "", {
+        far: params.get("far") === "1",
+      })
     )],
 
   ["GET", "/playlist", async ({ db }) => ({ results: await library.liked(db) })],
