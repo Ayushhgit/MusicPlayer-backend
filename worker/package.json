@@ -1,0 +1,15 @@
+{
+  "name": "ayrax-worker",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "cf dev",
+    "test": "node --test \"test/*.test.mjs\"",
+    "deploy": "cf deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "^2.2.3",
+    "cf": "^1.4.0",
+    "vite": "^8.4.6"
+  }
+}
