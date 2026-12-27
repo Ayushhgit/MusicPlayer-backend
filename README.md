@@ -1,8 +1,8 @@
-# Ayrax backend
+# Sora backend
 
 **The app now uses the Cloudflare Worker in [`worker/`](worker/README.md).** The Python server below is the earlier version. It still works, but YouTube blocks it on most hosts, including Render.
 
-FastAPI server for the Ayrax app: YouTube search and audio, playlists, history, lyrics and AI picks.
+FastAPI server for the Sora app: YouTube search and audio, playlists, history, lyrics and AI picks.
 
 ## Run it locally
 

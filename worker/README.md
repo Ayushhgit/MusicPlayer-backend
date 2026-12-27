@@ -1,4 +1,4 @@
-# Ayrax on Cloudflare
+# Sora on Cloudflare
 
 The app's server: a Cloudflare Worker with a D1 database. Both fit the free plan.
 
