@@ -10,6 +10,7 @@ export default defineConfig({
       DB: bindings.d1({ name: "ayrax" }),
       APP_API_KEY: bindings.secret(),
       GEMINI_API_KEY: bindings.secret(),
+      YOUTUBE_API_KEY: bindings.secret(),
     },
   },
 });

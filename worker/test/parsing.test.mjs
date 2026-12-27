@@ -5,6 +5,7 @@ import { splitSpeech } from "../src/ai.js";
 import { toSong } from "../src/library.js";
 import { cleanTitle, parseDuration, parseLrc, pickBest, searchesFor, splitTitle } from "../src/lyrics.js";
 import { romanize } from "../src/romanize.js";
+import { formatDuration, searchSongs } from "../src/search.js";
 import { parseEmbed, parseSpotifyUrl } from "../src/spotify.js";
 
 test("cleans up video titles", () => {
@@ -61,6 +62,29 @@ test("understands Spotify links and pages", () => {
   const page = `<script id="__NEXT_DATA__" type="application/json">${JSON.stringify({ props: { pageProps: { state: { data: { entity } } } } })}</script>`;
   assert.deepEqual(parseEmbed(page), { name: "Mix", queries: ["Adele - Hello", "Solo"] });
   assert.deepEqual(parseEmbed("<html>"), { name: "Spotify Import", queries: [] });
+});
+
+test("reads the official search", async (t) => {
+  assert.equal(formatDuration("PT3M5S"), "3:05");
+  assert.equal(formatDuration("PT1H2M"), "1:02:00");
+  assert.equal(formatDuration("PT45S"), "0:45");
+  assert.equal(formatDuration("P0D"), "");
+
+  t.mock.method(console, "error", () => {});
+  const video = (id, duration) => ({ id, snippet: { title: id, channelTitle: "C" }, contentDetails: { duration } });
+  const answers = [
+    { items: [{ id: { videoId: "b" } }, { id: { videoId: "live" } }, { id: { videoId: "a" } }] },
+    { items: [video("a", "PT1M"), video("b", "PT2M"), video("live", "P0D")] },
+  ];
+  const fetch = t.mock.method(globalThis, "fetch", async () => Response.json(answers.shift()));
+  const songs = await searchSongs({ YOUTUBE_API_KEY: "secret" }, "x");
+  assert.deepEqual(songs.map((s) => [s.video_id, s.duration]), [["b", "2:00"], ["a", "1:00"]]);
+  assert.ok(fetch.mock.calls.every((c) => !c.arguments[0].includes("secret")));
+
+  fetch.mock.mockImplementation(async () =>
+    Response.json({ error: { errors: [{ reason: "quotaExceeded" }] } }, { status: 403 })
+  );
+  await assert.rejects(searchSongs({}, "x"), { status: 429 });
 });
 
 test("splits speech without losing words", () => {

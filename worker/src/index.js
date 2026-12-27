@@ -3,6 +3,7 @@ import { HttpError } from "./http.js";
 import * as library from "./library.js";
 import { findLyrics } from "./lyrics.js";
 import { romanizeLyrics } from "./romanize.js";
+import { searchSongs } from "./search.js";
 import { readSpotify } from "./spotify.js";
 import { YOUTUBE_CLIENTS } from "./youtube.js";
 
@@ -21,6 +22,8 @@ const limitOf = (params, fallback) => Math.min(Math.max(parseInt(params.get("lim
  */
 const ROUTES = [
   ["GET", "/youtube-clients", () => YOUTUBE_CLIENTS],
+  // Only for when YouTube refuses the phone's own search.
+  ["GET", "/search", async ({ env, params }) => ({ results: await searchSongs(env, required(params, "q")) })],
 
   ["GET", "/lyrics", async ({ env, params }) =>
     romanizeLyrics(

@@ -25,5 +25,6 @@ npx cf deploy --secrets-file .env.secrets.json
 
 - `APP_API_KEY`: must match `EXPO_PUBLIC_API_KEY` in the app. Without it the server refuses everyone.
 - `GEMINI_API_KEY`: for AI picks and the DJ.
+- `YOUTUBE_API_KEY`: YouTube Data API v3, for the backup search (100 a day) when YouTube refuses the phone's own.
 
 After adding a file to `migrations/`, run `npx cf d1 migrations apply <database id>`. `npx cf d1 list` shows the ID.
