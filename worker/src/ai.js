@@ -1,15 +1,23 @@
 import { getJson, HttpError } from "./http.js";
 
 // The second is for when the first is overloaded or out of free requests.
-const MODELS = ["gemini-2.5-flash", "gemini-flash-lite-latest"];
+const MODELS = [
+  { model: "gemini-2.5-flash", timeout: 12000 },
+  { model: "gemini-flash-lite-latest", timeout: 12000 },
+];
+// Google now answers for gemini-2.5-flash with a lite model that makes up songs. This one
+// knows music, but takes 10 to 20 seconds. The app waits 40 seconds or a little more.
+const MUSIC_MODELS = [
+  { model: "gemini-3.6-flash", timeout: 25000 },
+  { model: "gemini-flash-lite-latest", timeout: 12000 },
+];
 const MAX_SPEECH = 180; // characters Google's speech service takes at once
 
-/** `timeouts` has one limit per model, in ms. */
-export async function askGemini(env, prompt, config = {}, timeouts = [12000, 12000]) {
+export async function askGemini(env, prompt, config = {}, models = MODELS) {
   let failure;
-  for (const [i, model] of MODELS.entries()) {
+  for (const { model, timeout } of models) {
     try {
-      const reply = await askModel(model, env, prompt, config, timeouts[i]);
+      const reply = await askModel(model, env, prompt, config, timeout);
       if (reply) return reply;
       failure = new Error(`${model} gave an empty answer`);
     } catch (error) {
@@ -65,7 +73,7 @@ export async function recommend(env, songs, { avoid = [], count }) {
       env,
       recommendPrompt(songs, avoid, count),
       {
-        thinkingConfig: undefined, // think as much as the model likes: it picks better songs
+        thinkingConfig: { thinkingLevel: "low" }, // more takes twice as long for similar picks
         responseMimeType: "application/json",
         responseSchema: {
           type: "OBJECT",
@@ -74,7 +82,7 @@ export async function recommend(env, songs, { avoid = [], count }) {
           propertyOrdering: ["vibe", "songs"],
         },
       },
-      [25000, 12000] // the app waits 40 seconds or a little more
+      MUSIC_MODELS
     );
     const picks = JSON.parse(reply).songs.filter((s) => typeof s === "string" && s.trim());
     return [...new Set(picks)].slice(0, count);

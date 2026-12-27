@@ -116,8 +116,9 @@ test("asks for songs that go with the current one", async (t) => {
     reply({ vibe: "desi hip hop", songs: ["A - One", "A - One", "", 3, "B - Two", "C - Three"] })
   );
   assert.deepEqual(await recommend({}, songs, { count: 2 }), ["A - One", "B - Two"]);
-  const { generationConfig } = JSON.parse(fetch.mock.calls[0].arguments[1].body);
-  assert.equal("thinkingConfig" in generationConfig, false); // it may think
+  const [url, { body }] = fetch.mock.calls[0].arguments;
+  assert.match(url, /gemini-3\.6-flash:/); // not the lite model behind gemini-2.5-flash
+  assert.equal(JSON.parse(body).generationConfig.thinkingConfig.thinkingLevel, "low");
   fetch.mock.mockImplementation(async () => reply({ vibe: "nothing" }));
   await assert.rejects(recommend({}, songs, { count: 2 }), { status: 502 });
 });
