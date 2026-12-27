@@ -58,7 +58,11 @@ const ROUTES = [
   ["POST", "/ai/autoplay", async ({ env, body }) => {
     if (!Array.isArray(body.recent_songs) || !body.recent_songs.length) throw new HttpError(422, "Missing songs");
     const count = Math.min(Math.max(parseInt(body.count) || 5, 1), 20);
-    return { queries: await recommend(env, body.recent_songs.slice(0, 50), count) };
+    const avoid = (Array.isArray(body.avoid) ? body.avoid : [])
+      .filter((name) => typeof name === "string")
+      .slice(0, 40)
+      .map((name) => name.slice(0, 200));
+    return { queries: await recommend(env, body.recent_songs.slice(0, 10), { avoid, count }) };
   }],
   ["POST", "/ai/dj-transition", ({ env, body }) => {
     if (!body.next_song) throw new HttpError(422, "Missing the next song");

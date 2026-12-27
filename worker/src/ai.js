@@ -4,11 +4,12 @@ import { getJson, HttpError } from "./http.js";
 const MODELS = ["gemini-2.5-flash", "gemini-flash-lite-latest"];
 const MAX_SPEECH = 180; // characters Google's speech service takes at once
 
-export async function askGemini(env, prompt, config = {}) {
+/** `timeouts` has one limit per model, in ms. */
+export async function askGemini(env, prompt, config = {}, timeouts = [12000, 12000]) {
   let failure;
-  for (const model of MODELS) {
+  for (const [i, model] of MODELS.entries()) {
     try {
-      const reply = await askModel(model, env, prompt, config);
+      const reply = await askModel(model, env, prompt, config, timeouts[i]);
       if (reply) return reply;
       failure = new Error(`${model} gave an empty answer`);
     } catch (error) {
@@ -19,14 +20,14 @@ export async function askGemini(env, prompt, config = {}) {
   throw failure;
 }
 
-async function askModel(model, env, prompt, config) {
+async function askModel(model, env, prompt, config, timeout) {
   const data = await getJson(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
     method: "POST",
-    timeout: 12000,
+    timeout,
     headers: { "content-type": "application/json", "x-goog-api-key": env.GEMINI_API_KEY },
     body: JSON.stringify({
       contents: [{ parts: [{ text: prompt }] }],
-      // These are simple requests, and thinking first makes them several times slower.
+      // Most of these are simple, and thinking first makes them several times slower.
       generationConfig: { thinkingConfig: { thinkingBudget: 0 }, ...config },
     }),
   });
@@ -36,22 +37,47 @@ async function askModel(model, env, prompt, config) {
 const describe = (song) =>
   `${String(song?.title || "Unknown").slice(0, 200)} by ${String(song?.channel || "Unknown").slice(0, 100)}`;
 
-/** Songs that follow on from the given ones, as "Artist - Title". */
-export async function recommend(env, songs, count) {
-  const prompt = `You are an expert music curator. The user listened to these songs, most recent first:
-${songs.map((song) => `- ${describe(song)}`).join("\n")}
+/**
+ * What to ask for songs that go with the first of `songs`. The others only give context:
+ * weighing them all equally is what used to pull the answers away from the current song.
+ */
+export function recommendPrompt(songs, avoid, count) {
+  const [current, ...others] = songs;
+  const list = (items) => items.map((item) => `- ${item}`).join("\n");
+  return `You are an expert music curator making a radio that starts from this song:
+${describe(current)}
 
-Recommend ${count} other songs that would follow well in a queue. The most recent songs matter most: match their
-genre, language, vibe and tempo first. If the list mixes styles, include the older ones less.
-Only name real, released songs you are sure exist. Do not recommend songs from the list above, and use each
-artist at most twice.
-Format each one as "Artist - Title".`;
+First work out its exact genre and subgenre, scene, era, mood, tempo and energy. Then recommend ${count} other songs
+a fan of this very song would want to hear next.
+- Genre, mood and energy must match the song. The language may differ if they do.
+- Look beyond the most famous songs: mix well known ones with lesser known ones from the same scene.
+- Only name real, released songs you are sure exist, and use each artist at most twice.
+${others.length ? `\nThe listener also enjoyed these in the same session, for context only:\n${list(others.map(describe))}\n` : ""}${
+    avoid.length ? `\nDo not recommend any of these, which they know already:\n${list(avoid)}\n` : ""
+  }
+Give the description in "vibe" and the songs in "songs", each as "Artist - Title".`;
+}
+
+/** Songs that go with the first of the given ones, as "Artist - Title". */
+export async function recommend(env, songs, { avoid = [], count }) {
   try {
-    const reply = await askGemini(env, prompt, {
-      responseMimeType: "application/json",
-      responseSchema: { type: "ARRAY", items: { type: "STRING" } },
-    });
-    return JSON.parse(reply).filter((s) => typeof s === "string" && s.trim()).slice(0, count);
+    const reply = await askGemini(
+      env,
+      recommendPrompt(songs, avoid, count),
+      {
+        thinkingConfig: undefined, // think as much as the model likes: it picks better songs
+        responseMimeType: "application/json",
+        responseSchema: {
+          type: "OBJECT",
+          properties: { vibe: { type: "STRING" }, songs: { type: "ARRAY", items: { type: "STRING" } } },
+          required: ["vibe", "songs"],
+          propertyOrdering: ["vibe", "songs"],
+        },
+      },
+      [25000, 12000] // the app waits 40 seconds or a little more
+    );
+    const picks = JSON.parse(reply).songs.filter((s) => typeof s === "string" && s.trim());
+    return [...new Set(picks)].slice(0, count);
   } catch (error) {
     console.error("Recommendations failed:", error.message);
     throw new HttpError(502, "The AI didn't answer. Try again in a moment.");

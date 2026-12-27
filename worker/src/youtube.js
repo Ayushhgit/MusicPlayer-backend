@@ -9,6 +9,25 @@
 export const YOUTUBE_CLIENTS = {
   // The mobile site, whose answers are a quarter of the size of the desktop one's.
   search: { clientName: "MWEB", clientVersion: "2.20260708.05.00", hl: "en" },
+  // YouTube Music, for songs that go with other songs (its "radio"). The app has a copy of
+  // this in mobile/src/lib/youtube.js, for when it can't reach the server.
+  music: {
+    api: "https://music.youtube.com/youtubei/v1",
+    id: 67,
+    client: {
+      clientName: "WEB_REMIX",
+      clientVersion: "1.20260707.12.00",
+      userAgent:
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/138.0.0.0 Safari/537.36",
+      hl: "en",
+    },
+    radio: {
+      params: "wAEB",
+      enablePersistentPlaylistPanel: true,
+      isAudioOnly: true,
+      tunerSettingValue: "AUTOMIX_SETTING_NORMAL",
+    },
+  },
   // Apps whose audio links work as they are, best first.
   players: [
     {

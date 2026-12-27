@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { splitSpeech } from "../src/ai.js";
+import { recommend, recommendPrompt, splitSpeech } from "../src/ai.js";
 import { toSong } from "../src/library.js";
 import { cleanTitle, parseDuration, parseLrc, pickBest, searchesFor, splitTitle } from "../src/lyrics.js";
 import { romanize } from "../src/romanize.js";
 import { formatDuration, searchSongs } from "../src/search.js";
+import worker from "../src/index.js";
 import { parseEmbed, parseSpotifyUrl } from "../src/spotify.js";
+import { YOUTUBE_CLIENTS } from "../src/youtube.js";
 
 test("cleans up video titles", () => {
   assert.equal(cleanTitle("Blinding Lights (Official Video) [4K]"), "Blinding Lights");
@@ -98,4 +100,48 @@ test("rejects songs without a proper ID", () => {
   assert.throws(() => toSong({ video_id: "../../etc" }), { status: 422 });
   assert.throws(() => toSong(null), { status: 422 });
   assert.equal(toSong({ video_id: "aaaaaaaaaaa", title: "x".repeat(900) }).title.length, 500);
+});
+
+test("asks for songs that go with the current one", async (t) => {
+  t.mock.method(console, "error", () => {});
+  const songs = [{ title: "Nanchaku", channel: "Seedhe Maut" }, { title: "Too Sweet", channel: "Hozier" }];
+  const prompt = recommendPrompt(songs, ["raga - aag"], 12);
+  assert.ok(prompt.indexOf("Nanchaku by Seedhe Maut") < prompt.indexOf("genre"));
+  assert.match(prompt, /context only:\n- Too Sweet by Hozier/);
+  assert.match(prompt, /know already:\n- raga - aag/);
+  assert.doesNotMatch(recommendPrompt([songs[0]], [], 5), /context only|know already/);
+
+  const reply = (data) => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify(data) }] } }] });
+  const fetch = t.mock.method(globalThis, "fetch", async () =>
+    reply({ vibe: "desi hip hop", songs: ["A - One", "A - One", "", 3, "B - Two", "C - Three"] })
+  );
+  assert.deepEqual(await recommend({}, songs, { count: 2 }), ["A - One", "B - Two"]);
+  const { generationConfig } = JSON.parse(fetch.mock.calls[0].arguments[1].body);
+  assert.equal("thinkingConfig" in generationConfig, false); // it may think
+  fetch.mock.mockImplementation(async () => reply({ vibe: "nothing" }));
+  await assert.rejects(recommend({}, songs, { count: 2 }), { status: 502 });
+});
+
+test("answers old and new versions of the app", async (t) => {
+  const texts = [];
+  t.mock.method(globalThis, "fetch", async (url, { body }) => {
+    texts.push(JSON.parse(body).contents[0].parts[0].text);
+    return Response.json({ candidates: [{ content: { parts: [{ text: '{"vibe":"x","songs":["A - One"]}' }] } }] });
+  });
+  // Cloudflare's own comparison, which Node doesn't have.
+  crypto.subtle.timingSafeEqual ??= (a, b) => Buffer.from(a).equals(Buffer.from(b));
+  const env = { APP_API_KEY: "key" };
+  const ask = async (path, body) => {
+    const options = { headers: { "x-api-key": "key" }, ...(body && { method: "POST", body: JSON.stringify(body) }) };
+    return (await worker.fetch(new Request(`https://x${path}`, options), env)).json();
+  };
+  const recent_songs = [{ title: "Now", channel: "A" }, { title: "Before", channel: "B" }];
+  assert.deepEqual(await ask("/ai/autoplay", { recent_songs, count: 5 }), { queries: ["A - One"] });
+  assert.deepEqual(await ask("/ai/autoplay", { recent_songs, count: 5, avoid: ["b - x", 7] }), { queries: ["A - One"] });
+  assert.match(texts[0], /starts from this song:\nNow by A/);
+  assert.match(texts[1], /- b - x\n/);
+
+  const { search, players, music } = await ask("/youtube-clients");
+  assert.ok(search && players.length);
+  assert.deepEqual(music, YOUTUBE_CLIENTS.music);
 });
