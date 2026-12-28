@@ -3,8 +3,9 @@ import { HttpError } from "./http.js";
 /**
  * Signing in with Google, through the phone's browser:
  *   1. The app starts a login and gets its ID and a secret.
- *   2. The browser opens /sign-in with the ID, where Firebase asks Google who this is.
- *   3. The page trades Firebase's proof for a code, and opens the app with it.
+ *   2. The browser opens /sign-in with the ID, which leads to Google and back to /signed-in.
+ *   3. That page has Firebase confirm who this is, trades its proof for a code, and opens
+ *      the app with it.
  *   4. The app trades the code and its secret for a session.
  * The code alone is useless to whoever sees it, and so is a login link sent to someone
  * else, since the code goes to the phone that signed in.
@@ -91,27 +92,33 @@ async function findUser(db, { id, email, name = "", picture = "" }) {
   );
 }
 
-/** Called by the page once Google has answered. Returns the code for the app. */
+/**
+ * Called by the page once Google has answered. Returns the code for the app. Someone may
+ * start over in another browser, so until the app has used one, the latest code counts.
+ */
 export async function approveLogin(db, { login, token }, verify = readIdToken) {
   const person = await verify(token);
   const waiting = await db
-    .prepare("SELECT 1 FROM logins WHERE id = ? AND user_id IS NULL AND created_at > ?")
+    .prepare("SELECT 1 FROM logins WHERE id = ? AND created_at > ?")
     .bind(String(login), Date.now() - LOGIN_TIME).first();
   if (!waiting) throw new HttpError(410, EXPIRED);
   const user = await findUser(db, person);
   const code = newToken();
   const { meta } = await db
-    .prepare("UPDATE logins SET user_id = ?, code_hash = ? WHERE id = ? AND user_id IS NULL")
-    .bind(user.id, await hash(code), String(login)).run();
+    .prepare("UPDATE logins SET user_id = ?, code_hash = ? WHERE id = ?")
+    .bind(user.id, await hash(shortCode(code)), String(login)).run();
   if (!meta.changes) throw new HttpError(410, EXPIRED);
   return { code };
 }
+
+/** People may have to type the code. The start is plenty for the few minutes it works. */
+const shortCode = (code) => String(code).toLowerCase().replace(/[^0-9a-z]/g, "").slice(0, 10);
 
 /** Called by the app. Works once. */
 export async function finishLogin(db, { login, secret, code }) {
   const done = await db
     .prepare("DELETE FROM logins WHERE id = ? AND secret_hash = ? AND code_hash = ? AND created_at > ? RETURNING user_id")
-    .bind(String(login), await hash(String(secret)), await hash(String(code)), Date.now() - LOGIN_TIME).first();
+    .bind(String(login), await hash(String(secret)), await hash(shortCode(code)), Date.now() - LOGIN_TIME).first();
   if (!done) throw new HttpError(410, EXPIRED);
   const token = newToken();
   await db.prepare("INSERT INTO sessions (token_hash, user_id) VALUES (?, ?)").bind(await hash(token), done.user_id).run();

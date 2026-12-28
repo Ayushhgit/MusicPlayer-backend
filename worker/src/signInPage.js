@@ -1,69 +1,57 @@
-const SDK = "https://www.gstatic.com/firebasejs/12.7.0";
-// Not secrets: every web page that uses Firebase shows these. What protects the project is
-// its list of authorized domains.
-const FIREBASE = {
-  apiKey: "AIzaSyD5okuq6YUE6oIGm_hV69N-3X3NCy78QDg",
-  authDomain: "sora-music-4d739.firebaseapp.com",
-  projectId: "sora-music-4d739",
-  appId: "1:172992982761:web:f50bf103fad61c9eba0a78",
-};
-const APP = { scheme: "sora-music", package: "com.anonymous.mobile" };
+// Not secrets: every web page that uses Firebase and Google shows these. What protects them
+// is Google's list of addresses it may send people back to.
+const API_KEY = "AIzaSyD5okuq6YUE6oIGm_hV69N-3X3NCy78QDg";
+const CLIENT_ID = "172992982761-knl6uic1qrgcjsi0nf92ue01a6m41roq.apps.googleusercontent.com";
+const FIREBASE = "https://identitytoolkit.googleapis.com";
+const RETURN_PATH = "/signed-in";
 
-const script = (login) => `
-import { initializeApp } from "${SDK}/firebase-app.js";
-import { browserPopupRedirectResolver, GoogleAuthProvider, inMemoryPersistence, initializeAuth, signInWithPopup }
-  from "${SDK}/firebase-auth.js";
-
-// Nobody stays signed in to this page; only the app does.
-const auth = initializeAuth(initializeApp(${JSON.stringify(FIREBASE)}), {
-  persistence: inMemoryPersistence, popupRedirectResolver: browserPopupRedirectResolver,
-});
-const google = new GoogleAuthProvider();
-google.setCustomParameters({ prompt: "select_account" });
-
-const button = document.querySelector("button");
+/**
+ * Runs once Google sends the browser back, with its answer after the # in the address.
+ * Google may be asked from any browser, since nothing is remembered in this one.
+ */
+const script = `
+const answer = new URLSearchParams(location.hash.slice(1));
+history.replaceState(null, "", location.pathname);
+const login = answer.get("state") ?? "";
 const message = document.querySelector("p");
-const say = (text) => { message.textContent = text; };
-let back = null;
+const link = document.querySelector("a");
+const note = document.querySelector("small");
+const show = (text, label, href) => {
+  message.textContent = text;
+  link.textContent = label;
+  link.href = href;
+  link.hidden = false;
+};
 
-async function signIn() {
-  button.disabled = true;
-  say("Choose your account in the window that opens.");
-  try {
-    const { user } = await signInWithPopup(auth, google);
-    say("One moment.");
-    const response = await fetch("/auth/approve", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ login: ${JSON.stringify(login)}, token: await user.getIdToken() }),
-    });
-    const answer = await response.json();
-    if (!response.ok) throw new Error(answer.detail);
-    // Named by package, so that no other app can take the code.
-    back = "intent://signed-in?code=" + answer.code + "#Intent;scheme=${APP.scheme};package=${APP.package};end";
-    button.textContent = "Open Sora";
-    say("You're signed in. Go back to Sora.");
-    location.href = back;
-  } catch (error) {
-    const known = {
-      "auth/popup-closed-by-user": "The window was closed before you chose an account.",
-      "auth/cancelled-popup-request": "The window was closed before you chose an account.",
-      "auth/popup-blocked": "Your browser blocked the window. Allow pop-ups for this page, then try again.",
-      "auth/network-request-failed": "No connection to Google. Check your internet and try again.",
-    };
-    say(known[error.code] || (error.code ? "Google sign-in failed (" + error.code + "). Try again." : error.message));
-  } finally {
-    button.disabled = false;
-  }
+async function post(url, body, problem) {
+  const response = await fetch(url, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }).catch(() => { throw new Error("No connection. Check your internet and try again."); });
+  const result = await response.json().catch(() => ({}));
+  if (!response.ok) throw new Error(problem ? problem + " (" + (result.error?.message ?? response.status) + ")" : result.detail);
+  return result;
 }
 
-button.addEventListener("click", () => { if (back) location.href = back; else signIn(); });
-button.disabled = false;
+try {
+  if (!answer.get("access_token")) throw new Error("You didn't choose an account.");
+  const { idToken } = await post("${FIREBASE}/v1/accounts:signInWithIdp?key=${API_KEY}", {
+    postBody: new URLSearchParams({ access_token: answer.get("access_token"), providerId: "google.com" }).toString(),
+    requestUri: location.origin,
+    returnSecureToken: true,
+  }, "Google sign-in failed");
+  const { code } = await post("/auth/approve", { login, token: idToken });
+  // Useless to any other app that would take it, see accounts.js.
+  const back = "sora-music://signed-in?code=" + code;
+  show("You're signed in.", "Open Sora", back);
+  const short = code.slice(0, 10).toUpperCase();
+  note.textContent = "If Sora doesn't open, tap Enter code there and type " + short.slice(0, 5) + " " + short.slice(5);
+  location.href = back; // some browsers wait for a tap
+} catch (error) {
+  show(error.message, "Try again", "/sign-in?login=" + encodeURIComponent(login));
+}
 `;
 
-/** The page the app opens in the browser. `login` comes from the address, so it is checked. */
-export function signInPage(login) {
-  const valid = /^[0-9a-f]{64}$/.test(login ?? "");
+function page(text, code) {
   const nonce = crypto.randomUUID();
   const html = `<!doctype html>
 <html lang="en">
@@ -77,20 +65,18 @@ export function signInPage(login) {
     justify-content: flex-end; max-width: 460px; margin-inline: auto; }
   h1 { font-size: 44px; line-height: 1.05; letter-spacing: -0.02em; margin: 0 0 12px; }
   p { margin: 0 0 28px; min-height: 2.9em; }
-  button { font: inherit; font-weight: 700; color: #8fc3ee; background: #10263a; border: 0; border-radius: 32px; min-height: 64px; }
-  button:disabled { opacity: 0.45; }
-  button:focus-visible { outline: 3px solid #fff3d6; outline-offset: 3px; }
+  a { font-weight: 700; text-align: center; text-decoration: none; border-radius: 32px; line-height: 64px; color: #8fc3ee; background: #10263a; }
+  small { font-size: 16px; min-height: 3em; margin-top: 20px; }
+  a[hidden] { display: none; }
+  a:focus-visible { outline: 3px solid #fff3d6; outline-offset: 3px; }
 </style>
 </head>
 <body>
 <h1>Sign in to Sora</h1>
-${
-  valid
-    ? `<p role="status">Your songs, playlists and stats stay with your Google account.</p>
-<button disabled>Continue with Google</button>
-<script type="module" nonce="${nonce}">${script(login)}</script>`
-    : `<p>This link doesn't work by itself. Open Sora and tap Continue with Google there.</p>`
-}
+<p role="status">${text}</p>
+<a hidden></a>
+<small></small>
+${code ? `<script type="module" nonce="${nonce}">${code}</script>` : ""}
 </body>
 </html>`;
   return new Response(html, {
@@ -101,10 +87,9 @@ ${
       "X-Content-Type-Options": "nosniff",
       "Content-Security-Policy": [
         "default-src 'none'",
-        `script-src 'nonce-${nonce}' https://www.gstatic.com/firebasejs/ https://apis.google.com`,
+        `script-src 'nonce-${nonce}'`,
         `style-src 'nonce-${nonce}'`,
-        "connect-src 'self' https://identitytoolkit.googleapis.com https://securetoken.googleapis.com https://www.gstatic.com",
-        `frame-src https://${FIREBASE.authDomain}`,
+        `connect-src 'self' ${FIREBASE}`,
         "base-uri 'none'",
         "form-action 'none'",
         "frame-ancestors 'none'",
@@ -112,3 +97,25 @@ ${
     },
   });
 }
+
+/** What the app opens in the browser: Google's list of accounts. */
+export function askGoogle(login, origin) {
+  if (!/^[0-9a-f]{64}$/.test(login ?? "")) {
+    return page("This link doesn't work by itself. Open Sora and tap Continue with Google there.");
+  }
+  const query = new URLSearchParams({
+    client_id: CLIENT_ID,
+    redirect_uri: origin + RETURN_PATH,
+    response_type: "token",
+    scope: "openid email profile",
+    prompt: "select_account",
+    state: login,
+  });
+  return new Response(null, {
+    status: 302,
+    headers: { Location: `https://accounts.google.com/o/oauth2/v2/auth?${query}`, "Cache-Control": "no-store" },
+  });
+}
+
+/** Where Google sends the browser afterwards. */
+export const returnPage = () => page("One moment.", script);

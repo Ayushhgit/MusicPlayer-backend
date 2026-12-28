@@ -1,4 +1,5 @@
 import { getJson, HttpError } from "./http.js";
+import { markedTiming, moveLines, readTiming } from "./videoTiming.js";
 
 const NO_LYRICS = { synced: false, sure: false, lines: [], plain: "" };
 
@@ -197,9 +198,12 @@ async function searchLrclib(params) {
  * Lyrics as { synced, sure, lines, plain }. When not `sure`, the lines may all be early or
  * late by the same amount, which the listener can correct in the app. `far` allows lines
  * from versions of quite another length, for apps that can do that; others get plain text.
+ * `video` is the video's ID; `song` and `map` are what the app knows, see videoTiming.js.
  */
-export async function findLyrics(title, channel, duration, { far = false } = {}) {
+export async function findLyrics(title, channel, duration, { far = false, video, song, map } = {}) {
   const seconds = parseDuration(duration);
+  const timing = readTiming(map, song) ?? (await markedTiming(video, seconds));
+  const target = timing?.length ?? seconds; // the length of the version to look for
   const videoWords = new Set(wordsOf(`${title} ${cleanArtist(channel)}`));
   const found = new Map(); // by LRCLIB's id, since searches overlap
   let failure = null;
@@ -208,22 +212,31 @@ export async function findLyrics(title, channel, duration, { far = false } = {})
     try {
       const results = await searchLrclib(params);
       if (!Array.isArray(results)) continue;
-      results.filter((item) => isSameSong(item, videoWords, seconds)).forEach((item) => found.set(item.id ?? item, item));
+      results.filter((item) => isSameSong(item, videoWords, seconds) || isSameSong(item, videoWords, target)).forEach((item) => found.set(item.id ?? item, item));
     } catch (error) {
       console.error("Lyrics search failed:", error.message);
       failure = error;
       if (error.status === 429) break; // asking on would only make it worse
     }
-    if ([...found.values()].some((item) => item.syncedLyrics && difference(item, seconds) <= CLOSE)) break;
+    if ([...found.values()].some((item) => item.syncedLyrics && difference(item, target) <= CLOSE)) break;
   }
 
-  const best = pickBest([...found.values()], seconds, { video: isVideo(title), far });
+  const items = [...found.values()];
+  let best = pickBest(items, seconds, { video: isVideo(title), far });
   if (!best) {
     // Not the same as a song without lyrics: the app tries again, or uses what it has.
     if (failure) throw new HttpError(503, "The lyrics site didn't answer. Try again in a moment.");
     return NO_LYRICS;
   }
-  const lines = best.synced ? parseLrc(best.item.syncedLyrics) : [];
+  let move = false;
+  if (timing) {
+    // Best are the song's own lyrics, moved to where the video has them.
+    const own = pickBest(items, target);
+    if (own.sure) best = own;
+    move = own.sure || !best.sure;
+  }
+  let lines = best.synced ? parseLrc(best.item.syncedLyrics) : [];
+  if (move) lines = moveLines(lines, timing);
   const plain = best.item.plainLyrics || parseLrc(best.item.syncedLyrics ?? "").map((line) => line.text).join("\n");
   return { synced: lines.length > 0, sure: best.sure && lines.length > 0, lines, plain };
 }

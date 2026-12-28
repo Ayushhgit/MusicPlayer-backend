@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { recommend, recommendPrompt, splitSpeech } from "../src/ai.js";
+import { recommend, recommendPrompt } from "../src/ai.js";
 import { toSong } from "../src/library.js";
 import {
   cleanTitle, findLyrics, parseDuration, parseLrc, pickBest, searchesFor, splitTitle,
@@ -149,13 +149,6 @@ test("reads the official search", async (t) => {
     Response.json({ error: { errors: [{ reason: "quotaExceeded" }] } }, { status: 403 })
   );
   await assert.rejects(searchSongs({}, "x"), { status: 429 });
-});
-
-test("splits speech without losing words", () => {
-  const text = "word ".repeat(100).trim();
-  const pieces = splitSpeech(text);
-  assert.ok(pieces.every((p) => p.length <= 180));
-  assert.equal(pieces.join(" "), text);
 });
 
 test("rejects songs without a proper ID", () => {

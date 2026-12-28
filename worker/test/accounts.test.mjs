@@ -111,11 +111,14 @@ test("a login works once, and only with the secret, the code and the key", async
   const { id, secret } = await call("POST", "/auth/start", { body: {} });
   const who = async () => ({ id: "g", email: "a@example.com" });
   assert.equal((await call("POST", "/auth/finish", { body: { login: id, secret, code: "x" } })).status, 410);
-  const { code } = await approveLogin(env.DB, { login: id }, who);
-  await assert.rejects(approveLogin(env.DB, { login: id }, who), { status: 410 });
+  const first = await approveLogin(env.DB, { login: id }, who);
+  const { code } = await approveLogin(env.DB, { login: id }, who); // again, in another browser
+  assert.equal((await call("POST", "/auth/finish", { body: { login: id, secret, code: first.code } })).status, 410);
   assert.equal((await call("POST", "/auth/finish", { body: { login: id, secret: "x", code } })).status, 410);
   assert.equal((await call("POST", "/auth/finish", { body: { login: id, secret, code }, headers: { "x-api-key": "no" } })).status, 401);
-  const { token } = await call("POST", "/auth/finish", { body: { login: id, secret, code } });
+  // Typed by hand, the way the page shows it.
+  const typed = `${code.slice(0, 5)} ${code.slice(5, 10)}`.toUpperCase();
+  const { token } = await call("POST", "/auth/finish", { body: { login: id, secret, code: typed } });
   assert.equal((await call("POST", "/auth/finish", { body: { login: id, secret, code } })).status, 410);
 
   assert.equal((await call("GET", "/playlist", { token })).status, 200);
@@ -193,11 +196,20 @@ test("taste comes along, and deleting an account takes everything with it", asyn
   assert.equal((await call("GET", "/playlist", friend)).results.length, 1);
 });
 
-test("the sign-in page doesn't repeat what is in its address", async () => {
-  const get = (query) => worker.fetch(new Request(`https://sora.test/sign-in${query}`), {}).then((r) => r.text());
-  assert.match(await get(`?login=${"a".repeat(64)}`), /Continue with Google<\/button>/);
-  const bad = await get('?login="><script>alert(1)</script>');
-  assert.doesNotMatch(bad, /alert|<script/);
+test("a login link leads to Google and back to this server", async () => {
+  const get = (path) => worker.fetch(new Request(`https://sora.test${path}`), {});
+  const login = "a".repeat(64);
+  const response = await get(`/sign-in?login=${login}`);
+  assert.equal(response.status, 302);
+  const to = new URL(response.headers.get("location"));
+  assert.equal(to.host, "accounts.google.com");
+  assert.equal(to.searchParams.get("redirect_uri"), "https://sora.test/signed-in");
+  assert.equal(to.searchParams.get("state"), login);
+
+  const wrong = await get("/sign-in?login=%3Cscript%3Ealert(1)%3C/script%3E");
+  assert.equal(wrong.status, 200);
+  assert.doesNotMatch(await wrong.text(), /alert/);
+  assert.match(await (await get("/signed-in")).text(), /auth\/approve/);
 });
 
 test("only takes real, current tokens for this app", async () => {

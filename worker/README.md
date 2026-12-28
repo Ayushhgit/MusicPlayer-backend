@@ -2,11 +2,11 @@
 
 The app's server: a Cloudflare Worker with a D1 database. Both fit the free plan.
 
-It keeps everyone's liked songs, playlists, history and listening stats, and handles lyrics, Spotify playlists, AI picks and the AI DJ. It never touches audio. YouTube refuses most requests from Cloudflare, so the phone searches and streams from YouTube itself, using the client details in `src/youtube.js`.
+It keeps everyone's liked songs, playlists, history and listening stats, and handles lyrics, Spotify playlists and AI picks. Lyrics are from [LRCLIB](https://lrclib.net). Where a video's music starts comes from the app, or from [SponsorBlock](https://sponsor.ajay.app) ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/)). It never touches audio. YouTube refuses most requests from Cloudflare, so the phone searches and streams from YouTube itself, using the client details in `src/youtube.js`.
 
 ## Accounts
 
-People sign in with Google, through Firebase (project `sora-music-4d739`). The app opens `/sign-in` in the browser, and that page sends it back with a code; `src/accounts.js` has the steps. The Firebase details in `src/signInPage.js` are public by design. In the Firebase console, Google must be on under Authentication, and this Worker's domain must be among the authorized domains.
+People sign in with Google, through Firebase (project `sora-music-4d739`). The app opens `/sign-in` in a browser the listener picks. That leads to Google and back to `/signed-in`, which opens the app with a code; `src/accounts.js` has the steps. The Google and Firebase details in `src/signInPage.js` are public by design. Google must be on under Authentication in the Firebase console, and `https://<this Worker>/signed-in` must be among the redirect URIs of the project's web client in the Google Cloud console.
 
 Everything is stored per person in D1. The app key only says that a request comes from the app; the session token says who it is for.
 
@@ -42,7 +42,7 @@ npx cf deploy --secrets-file .env.secrets.json
 ```
 
 - `APP_API_KEY`: must match `EXPO_PUBLIC_API_KEY` in the app. Without it the server refuses everyone.
-- `GEMINI_API_KEY`: for the DJ, and for song ideas when YouTube Music doesn't answer.
+- `GEMINI_API_KEY`: for song ideas when YouTube Music doesn't answer.
 - `YOUTUBE_API_KEY`: YouTube Data API v3, for the backup search (100 a day) when YouTube refuses the phone's own.
 
 After adding a file to `migrations/`, run `npx cf d1 migrations apply <database id>`. `npx cf d1 list` shows the ID.

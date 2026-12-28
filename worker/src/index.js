@@ -1,12 +1,12 @@
 import * as accounts from "./accounts.js";
-import { djClip, recommend } from "./ai.js";
+import { recommend } from "./ai.js";
 import { HttpError } from "./http.js";
 import * as library from "./library.js";
 import { loadTaste, saveListening, saveTaste, stats } from "./listening.js";
 import { findLyrics } from "./lyrics.js";
 import { romanizeLyrics } from "./romanize.js";
 import { searchSongs } from "./search.js";
-import { signInPage } from "./signInPage.js";
+import { askGoogle, returnPage } from "./signInPage.js";
 import { readSpotify } from "./spotify.js";
 import { YOUTUBE_CLIENTS } from "./youtube.js";
 
@@ -26,7 +26,8 @@ const limitOf = (params, fallback) => Math.min(Math.max(parseInt(params.get("lim
  */
 // For the browser, which has no key.
 const OPEN = [
-  ["GET", "/sign-in", ({ params }) => signInPage(params.get("login"))],
+  ["GET", "/sign-in", ({ params, request }) => askGoogle(params.get("login"), new URL(request.url).origin)],
+  ["GET", "/signed-in", () => returnPage()],
   ["POST", "/auth/approve", ({ db, body }) => accounts.approveLogin(db, body)],
 ];
 
@@ -44,6 +45,9 @@ const SHARED = [
       env,
       await findLyrics(required(params, "title", 500), params.get("artist") ?? "", params.get("duration") ?? "", {
         far: params.get("far") === "1",
+        video: params.get("id"),
+        song: params.get("song"),
+        map: params.get("map"),
       })
     )],
 
@@ -57,10 +61,6 @@ const SHARED = [
       .slice(0, 40)
       .map((name) => name.slice(0, 200));
     return { queries: await recommend(env, body.recent_songs.slice(0, 10), { avoid, count }) };
-  }],
-  ["POST", "/ai/dj-transition", ({ env, body }) => {
-    if (!body.next_song) throw new HttpError(422, "Missing the next song");
-    return djClip(env, body.previous_song, body.next_song);
   }],
 ];
 
