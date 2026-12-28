@@ -1,9 +1,12 @@
+import * as accounts from "./accounts.js";
 import { djClip, recommend } from "./ai.js";
 import { HttpError } from "./http.js";
 import * as library from "./library.js";
+import { loadTaste, saveListening, saveTaste, stats } from "./listening.js";
 import { findLyrics } from "./lyrics.js";
 import { romanizeLyrics } from "./romanize.js";
 import { searchSongs } from "./search.js";
+import { signInPage } from "./signInPage.js";
 import { readSpotify } from "./spotify.js";
 import { YOUTUBE_CLIENTS } from "./youtube.js";
 
@@ -18,9 +21,20 @@ const required = (params, name, max = 200) => {
 const limitOf = (params, fallback) => Math.min(Math.max(parseInt(params.get("limit")) || fallback, 1), 50);
 
 /**
- * [method, path pattern, handler]. Handlers get { env, db, params, body } and then the captured path parts, and return a Response or something to send as JSON.
+ * [method, path pattern, handler]. Handlers get { env, db, params, body, request, user } and
+ * then the captured path parts, and return a Response or something to send as JSON.
  */
-const ROUTES = [
+// For the browser, which has no key.
+const OPEN = [
+  ["GET", "/sign-in", ({ params }) => signInPage(params.get("login"))],
+  ["POST", "/auth/approve", ({ db, body }) => accounts.approveLogin(db, body)],
+];
+
+// For the app, whoever is using it.
+const SHARED = [
+  ["POST", "/auth/start", ({ db }) => accounts.startLogin(db)],
+  ["POST", "/auth/finish", ({ db, body }) => accounts.finishLogin(db, body)],
+
   ["GET", "/youtube-clients", () => YOUTUBE_CLIENTS],
   // Only for when YouTube refuses the phone's own search.
   ["GET", "/search", async ({ env, params }) => ({ results: await searchSongs(env, required(params, "q")) })],
@@ -32,28 +46,6 @@ const ROUTES = [
         far: params.get("far") === "1",
       })
     )],
-
-  ["GET", "/playlist", async ({ db }) => ({ results: await library.liked(db) })],
-  ["POST", "/playlist", ({ db, body }) => library.like(db, library.toSong(body)).then(() => OK)],
-  ["DELETE", `/playlist/${VIDEO}`, ({ db }, videoId) => library.unlike(db, videoId).then(() => OK)],
-
-  ["GET", "/history/recent", async ({ db, params }) => ({ results: await library.recent(db, limitOf(params, 20)) })],
-  ["GET", "/history/most-played", async ({ db, params }) => ({
-    results: await library.mostPlayed(db, limitOf(params, 20)),
-  })],
-  ["GET", "/history/stats", ({ db }) => library.stats(db)],
-  ["POST", "/history", ({ db, body }) => library.logPlay(db, library.toSong(body)).then(() => OK)],
-
-  ["GET", "/collections", async ({ db }) => ({ results: await library.playlists(db) })],
-  ["POST", "/collections", async ({ db, body }) => ({ collection: await library.createPlaylist(db, body) })],
-  ["PATCH", "/collections/(\\d+)", ({ db, body }, id) => library.renamePlaylist(db, id, body.name).then(() => OK)],
-  ["DELETE", "/collections/(\\d+)", ({ db }, id) => library.deletePlaylist(db, id).then(() => OK)],
-  ["GET", "/collections/(\\d+)/songs", async ({ db }, id) => ({ results: await library.playlistSongs(db, id) })],
-  ["POST", "/collections/(\\d+)/songs", async ({ db, body }, id) => ({
-    duplicate: !(await library.addToPlaylist(db, id, library.toSong(body))),
-  })],
-  ["DELETE", `/collections/(\\d+)/songs/${VIDEO}`, ({ db }, id, videoId) =>
-    library.removeFromPlaylist(db, id, videoId).then(() => OK)],
 
   // These two return searches, which the app runs itself.
   ["GET", "/spotify", ({ params }) => readSpotify(required(params, "url", 500))],
@@ -70,7 +62,48 @@ const ROUTES = [
     if (!body.next_song) throw new HttpError(422, "Missing the next song");
     return djClip(env, body.previous_song, body.next_song);
   }],
-].map(([method, path, handler]) => ({ method, pattern: new RegExp(`^${path}$`), handler }));
+];
+
+// For someone who is signed in. `user` is their ID.
+const PERSONAL = [
+  ["DELETE", "/auth/session", ({ db, request }) => accounts.signOut(db, request).then(() => OK)],
+  ["DELETE", "/account", ({ db, user }) => accounts.deleteAccount(db, user).then(() => OK)],
+
+  ["GET", "/playlist", async ({ db, user }) => ({ results: await library.liked(db, user) })],
+  ["POST", "/playlist", ({ db, user, body }) => library.like(db, user, library.toSong(body)).then(() => OK)],
+  ["DELETE", `/playlist/${VIDEO}`, ({ db, user }, videoId) => library.unlike(db, user, videoId).then(() => OK)],
+
+  ["GET", "/history/recent", async ({ db, user, params }) => ({
+    results: await library.recent(db, user, limitOf(params, 20)),
+  })],
+  ["GET", "/history/most-played", async ({ db, user, params }) => ({
+    results: await library.mostPlayed(db, user, limitOf(params, 20)),
+  })],
+  ["GET", "/history/stats", ({ db, user }) => library.totals(db, user)],
+  ["POST", "/history", ({ db, user, body }) => library.logPlay(db, user, library.toSong(body)).then(() => OK)],
+  ["POST", "/listening", ({ db, user, body }) => saveListening(db, user, body).then(() => OK)],
+  ["GET", "/stats", ({ db, user, params }) => stats(db, user, params.get("from"))],
+  ["GET", "/taste", ({ db, user }) => loadTaste(db, user)],
+  ["POST", "/taste", ({ db, user, body }) => saveTaste(db, user, body).then(() => OK)],
+
+  ["GET", "/collections", async ({ db, user }) => ({ results: await library.playlists(db, user) })],
+  ["POST", "/collections", async ({ db, user, body }) => ({ collection: await library.createPlaylist(db, user, body) })],
+  ["PATCH", "/collections/(\\d+)", ({ db, user, body }, id) =>
+    library.renamePlaylist(db, user, id, body.name).then(() => OK)],
+  ["DELETE", "/collections/(\\d+)", ({ db, user }, id) => library.deletePlaylist(db, user, id).then(() => OK)],
+  ["GET", "/collections/(\\d+)/songs", async ({ db, user }, id) => ({
+    results: await library.playlistSongs(db, user, id),
+  })],
+  ["POST", "/collections/(\\d+)/songs", async ({ db, user, body }, id) => ({
+    duplicate: !(await library.addToPlaylist(db, user, id, library.toSong(body))),
+  })],
+  ["DELETE", `/collections/(\\d+)/songs/${VIDEO}`, ({ db, user }, id, videoId) =>
+    library.removeFromPlaylist(db, user, id, videoId).then(() => OK)],
+];
+
+const compile = (routes) =>
+  routes.map(([method, path, handler]) => ({ method, pattern: new RegExp(`^${path}$`), handler }));
+const [open, shared, personal] = [OPEN, SHARED, PERSONAL].map(compile);
 
 async function sameKey(given, expected) {
   // Hashing first gives both the same length, which the comparison needs.
@@ -87,21 +120,36 @@ async function readBody(request) {
 
 async function handle(request, env) {
   const { pathname, searchParams } = new URL(request.url);
-  if (pathname === "/" || pathname === "/health") return { name: "Ayrax", ...OK };
+  if (pathname === "/" || pathname === "/health") return { name: "Sora", ...OK };
+
+  const db = env.DB;
+  /** Answer with the matching route, if one of these is. */
+  const answer = async (routes, user) => {
+    for (const { method, pattern, handler } of routes) {
+      const match = method === request.method && pathname.match(pattern);
+      if (!match) continue;
+      const context = { env, db, params: searchParams, request, user: await user?.() };
+      return handler({ ...context, body: await readBody(request) }, ...match.slice(1));
+    }
+    return undefined;
+  };
+
+  const page = await answer(open);
+  if (page) return page;
 
   // Without a key set on the server, nobody gets in.
   if (!env.APP_API_KEY || !(await sameKey(request.headers.get("x-api-key") ?? "", env.APP_API_KEY))) {
     throw new HttpError(401, "This app isn't allowed to use the server");
   }
-
-  for (const { method, pattern, handler } of ROUTES) {
-    const match = method === request.method && pathname.match(pattern);
-    if (match) {
-      const body = await readBody(request);
-      return handler({ env, db: env.DB, params: searchParams, body }, ...match.slice(1));
-    }
-  }
-  throw new HttpError(404, "Not found");
+  const result =
+    (await answer(shared)) ??
+    (await answer(personal, async () => {
+      const user = await accounts.whoIs(db, request);
+      if (!user) throw new HttpError(403, "Sign in to use this");
+      return user;
+    }));
+  if (result === undefined) throw new HttpError(404, "Not found");
+  return result;
 }
 
 export default {

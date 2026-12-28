@@ -1,0 +1,152 @@
+import { HttpError } from "./http.js";
+
+/**
+ * Signing in with Google, through the phone's browser:
+ *   1. The app starts a login and gets its ID and a secret.
+ *   2. The browser opens /sign-in with the ID, where Firebase asks Google who this is.
+ *   3. The page trades Firebase's proof for a code, and opens the app with it.
+ *   4. The app trades the code and its secret for a session.
+ * The code alone is useless to whoever sees it, and so is a login link sent to someone
+ * else, since the code goes to the phone that signed in.
+ */
+const PROJECT = "sora-music-4d739";
+const LOGIN_TIME = 15 * 60 * 1000;
+const KEYS = "https://www.googleapis.com/service_accounts/v1/jwk/securetoken@system.gserviceaccount.com";
+const EXPIRED = "This sign-in took too long. Start again in Sora.";
+
+const toHex = (bytes) => Array.from(new Uint8Array(bytes), (b) => b.toString(16).padStart(2, "0")).join("");
+const newToken = () => toHex(crypto.getRandomValues(new Uint8Array(32)));
+const hash = async (text) => toHex(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(text)));
+const fromBase64Url = (text) =>
+  Uint8Array.from(atob(text.replace(/-/g, "+").replace(/_/g, "/")), (c) => c.charCodeAt(0));
+
+// ── Firebase's proof ────────────────────────────────────────────────────────
+
+let keys = { list: [], until: 0 };
+
+async function findKey(kid) {
+  if (Date.now() > keys.until || !keys.list.some((key) => key.kid === kid)) {
+    const response = await fetch(KEYS);
+    if (!response.ok) throw new HttpError(502, "Google didn't answer. Try again.");
+    const age = Number(response.headers.get("cache-control")?.match(/max-age=(\d+)/)?.[1] ?? 300);
+    keys = { list: (await response.json()).keys, until: Date.now() + age * 1000 };
+  }
+  return keys.list.find((key) => key.kid === kid);
+}
+
+/** Check that an ID token is from Firebase, for this app and still valid. Returns { id, email, name, picture }. */
+export async function readIdToken(token, now = Date.now()) {
+  const refuse = () => new HttpError(401, "Google's answer wasn't valid. Try again.");
+  const [head, body, signature] = String(token).split(".");
+  let header, claims, signed;
+  try {
+    header = JSON.parse(new TextDecoder().decode(fromBase64Url(head)));
+    claims = JSON.parse(new TextDecoder().decode(fromBase64Url(body)));
+    signed = fromBase64Url(signature);
+  } catch {
+    throw refuse();
+  }
+  if (header.alg !== "RS256") throw refuse();
+  const jwk = await findKey(header.kid);
+  if (!jwk) throw refuse();
+  const algorithm = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+  const key = await crypto.subtle.importKey("jwk", { kty: jwk.kty, n: jwk.n, e: jwk.e }, algorithm, false, ["verify"]);
+  const seconds = now / 1000;
+  const id = claims.firebase?.identities?.["google.com"]?.[0]; // Google's own, not Firebase's
+  const valid =
+    (await crypto.subtle.verify(algorithm, key, signed, new TextEncoder().encode(`${head}.${body}`))) &&
+    claims.aud === PROJECT &&
+    claims.iss === `https://securetoken.google.com/${PROJECT}` &&
+    claims.exp > seconds &&
+    claims.iat <= seconds + 60 &&
+    claims.firebase?.sign_in_provider === "google.com" && id &&
+    claims.email_verified === true && claims.email;
+  if (!valid) throw refuse();
+  return { id: String(id), email: claims.email, name: claims.name, picture: claims.picture };
+}
+
+// ── Signing in ──────────────────────────────────────────────────────────────
+
+export async function startLogin(db) {
+  const id = newToken();
+  const secret = newToken();
+  await db.batch([
+    db.prepare("DELETE FROM logins WHERE created_at < ?").bind(Date.now() - LOGIN_TIME),
+    db.prepare("INSERT INTO logins (id, secret_hash, created_at) VALUES (?, ?, ?)").bind(id, await hash(secret), Date.now()),
+  ]);
+  return { id, secret };
+}
+
+/** The person's account: theirs already, waiting for their email, or new. */
+async function findUser(db, { id, email, name = "", picture = "" }) {
+  const details = [email.toLowerCase(), String(name).slice(0, 200), String(picture).slice(0, 1000)];
+  const update = (where, value) =>
+    db.prepare(`UPDATE users SET google_id = ?, email = ?, name = ?, picture = ? WHERE ${where} RETURNING id`)
+      .bind(id, ...details, value).first();
+  return (
+    (await update("google_id = ?", id)) ??
+    (await update("google_id IS NULL AND email = ?", details[0])) ??
+    db.prepare("INSERT INTO users (google_id, email, name, picture) VALUES (?, ?, ?, ?) RETURNING id")
+      .bind(id, ...details).first()
+  );
+}
+
+/** Called by the page once Google has answered. Returns the code for the app. */
+export async function approveLogin(db, { login, token }, verify = readIdToken) {
+  const person = await verify(token);
+  const waiting = await db
+    .prepare("SELECT 1 FROM logins WHERE id = ? AND user_id IS NULL AND created_at > ?")
+    .bind(String(login), Date.now() - LOGIN_TIME).first();
+  if (!waiting) throw new HttpError(410, EXPIRED);
+  const user = await findUser(db, person);
+  const code = newToken();
+  const { meta } = await db
+    .prepare("UPDATE logins SET user_id = ?, code_hash = ? WHERE id = ? AND user_id IS NULL")
+    .bind(user.id, await hash(code), String(login)).run();
+  if (!meta.changes) throw new HttpError(410, EXPIRED);
+  return { code };
+}
+
+/** Called by the app. Works once. */
+export async function finishLogin(db, { login, secret, code }) {
+  const done = await db
+    .prepare("DELETE FROM logins WHERE id = ? AND secret_hash = ? AND code_hash = ? AND created_at > ? RETURNING user_id")
+    .bind(String(login), await hash(String(secret)), await hash(String(code)), Date.now() - LOGIN_TIME).first();
+  if (!done) throw new HttpError(410, EXPIRED);
+  const token = newToken();
+  await db.prepare("INSERT INTO sessions (token_hash, user_id) VALUES (?, ?)").bind(await hash(token), done.user_id).run();
+  const user = await db.prepare("SELECT id, email, name, picture FROM users WHERE id = ?").bind(done.user_id).first();
+  return { token, user };
+}
+
+// ── Afterwards ──────────────────────────────────────────────────────────────
+
+const tokenOf = (request) => request.headers.get("authorization")?.match(/^Bearer (\w+)$/)?.[1];
+
+/** The ID of whoever sent this request, or null. */
+export async function whoIs(db, request) {
+  const token = tokenOf(request);
+  if (token) {
+    const session = await db.prepare("SELECT user_id FROM sessions WHERE token_hash = ?").bind(await hash(token)).first();
+    return session?.user_id ?? null;
+  }
+  if (request.headers.has("x-accounts")) return null;
+  // Apps from before accounts know no one. They keep working for the first person's
+  // songs until that person signs in, and never after.
+  return (await db.prepare("SELECT id FROM users WHERE id = 1 AND google_id IS NULL").first())?.id ?? null;
+}
+
+export const signOut = async (db, request) =>
+  db.prepare("DELETE FROM sessions WHERE token_hash = ?").bind(await hash(tokenOf(request) ?? "")).run();
+
+/** Delete someone and everything that is theirs. */
+export const deleteAccount = (db, user) =>
+  db.batch(
+    [
+      "DELETE FROM playlist_songs WHERE playlist_id IN (SELECT id FROM playlists WHERE user_id = ?)",
+      ...["playlists", "liked", "history", "listening", "tastes", "sessions", "logins"].map(
+        (table) => `DELETE FROM ${table} WHERE user_id = ?`
+      ),
+      "DELETE FROM users WHERE id = ?",
+    ].map((sql) => db.prepare(sql).bind(user))
+  );

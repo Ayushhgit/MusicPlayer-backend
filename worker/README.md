@@ -2,7 +2,21 @@
 
 The app's server: a Cloudflare Worker with a D1 database. Both fit the free plan.
 
-It keeps liked songs, playlists and history, and handles lyrics, Spotify playlists, AI picks and the AI DJ. It never touches audio. YouTube refuses most requests from Cloudflare, so the phone searches and streams from YouTube itself, using the client details in `src/youtube.js`.
+It keeps everyone's liked songs, playlists, history and listening stats, and handles lyrics, Spotify playlists, AI picks and the AI DJ. It never touches audio. YouTube refuses most requests from Cloudflare, so the phone searches and streams from YouTube itself, using the client details in `src/youtube.js`.
+
+## Accounts
+
+People sign in with Google, through Firebase (project `sora-music-4d739`). The app opens `/sign-in` in the browser, and that page sends it back with a code; `src/accounts.js` has the steps. The Firebase details in `src/signInPage.js` are public by design. In the Firebase console, Google must be on under Authentication, and this Worker's domain must be among the authorized domains.
+
+Everything is stored per person in D1. The app key only says that a request comes from the app; the session token says who it is for.
+
+What was saved before accounts existed belongs to person 1, and waits for them to sign in. To say who that is:
+
+```
+npx cf d1 query <database id> --sql "UPDATE users SET email = ? WHERE id = 1 AND google_id IS NULL" --params "you@example.com"
+```
+
+Until then, old versions of the app keep working with those songs.
 
 ## If songs stop playing
 
