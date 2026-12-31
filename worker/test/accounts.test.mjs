@@ -215,6 +215,26 @@ test("adds up listening, once per batch, and per person", async () => {
   assert.equal((await call("GET", "/stats", owner)).since, null);
 });
 
+test("stats can end on a day, which is included", async () => {
+  const { call, signIn } = setup();
+  const friend = await signIn("friend@example.com");
+  const heard = (id, day, seconds) => ({ ...song(id), day, seconds, plays: 1, at: `${day}T10:00:00Z` });
+  const entries = [heard("a", "2026-01-31", 60), heard("b", "2026-02-01", 100), heard("a", "2026-02-01", 20), heard("c", "2026-02-02", 5)];
+  await call("POST", "/listening", { ...friend, body: { id: "1", entries } });
+
+  const day = await call("GET", "/stats?from=2026-02-01&to=2026-02-01", friend);
+  assert.deepEqual([day.seconds, day.plays, day.songs, day.since], [120, 2, 2, "2026-01-31"]);
+  assert.deepEqual(day.days, [{ day: "2026-02-01", seconds: 120 }]);
+  assert.deepEqual(day.top.map((s) => [s.title, s.plays, s.seconds]), [["Song b", 1, 100], ["Song a", 1, 20]]);
+
+  const until = await call("GET", "/stats?to=2026-02-01", friend);
+  assert.deepEqual([until.seconds, until.days.length, until.top.length], [180, 2, 2]);
+  const none = await call("GET", "/stats?from=2026-03-01&to=2026-03-01", friend);
+  assert.deepEqual([none.seconds, none.days, none.top, none.since], [0, [], [], "2026-01-31"]);
+  assert.equal((await call("GET", "/stats?from=2026-02-01", friend)).seconds, 125);
+  for (const to of ["2026-02-30", "today", "2026-2-1"]) assert.equal((await call("GET", `/stats?to=${to}`, friend)).status, 422);
+});
+
 test("counts batches once when two devices take turns or send at the same time", async () => {
   const { raw, call, signIn } = setup();
   const friend = await signIn("friend@example.com");

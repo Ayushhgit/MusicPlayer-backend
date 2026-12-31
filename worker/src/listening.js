@@ -66,33 +66,34 @@ export async function saveListening(db, user, { id, entries }, now = Date.now())
 }
 
 /**
- * What someone listened to since the day `from`, or ever:
+ * What someone listened to since the day `from`, or ever, up to and including the day `to`:
  *   seconds, plays, songs   totals
- *   since                   the first day with listening time
+ *   since                   the first day with listening time, whatever was asked
  *   days                    [{ day, seconds }]
  *   top                     [{ ...song, plays, seconds }], most played first
  */
-export async function stats(db, user, from) {
-  if (from && !isDay(from)) throw new HttpError(422, "That isn't a day");
+export async function stats(db, user, from, to) {
+  if ((from && !isDay(from)) || (to && !isDay(to))) throw new HttpError(422, "That isn't a day");
   const start = from || "";
+  const end = to || "9999-12-31";
   const [totals, since, days, top] = await db.batch([
     db.prepare(
       `SELECT COALESCE(SUM(seconds), 0) AS seconds, COALESCE(SUM(plays), 0) AS plays,
          COUNT(DISTINCT CASE WHEN plays > 0 THEN video_id END) AS songs
-       FROM listening WHERE user_id = ? AND day >= ?`
-    ).bind(user, start),
+       FROM listening WHERE user_id = ? AND day >= ? AND day <= ?`
+    ).bind(user, start, end),
     db.prepare("SELECT MIN(day) AS since FROM listening WHERE user_id = ? AND day > ''").bind(user),
     db.prepare(
       `SELECT day, SUM(seconds) AS seconds FROM listening
-       WHERE user_id = ? AND day >= ? AND day > '' GROUP BY day ORDER BY day`
-    ).bind(user, start),
+       WHERE user_id = ? AND day >= ? AND day <= ? AND day > '' GROUP BY day ORDER BY day`
+    ).bind(user, start, end),
     db.prepare(
       `SELECT h.video_id, h.title, h.channel, h.thumbnail, h.duration, l.plays, l.seconds
        FROM (SELECT video_id, SUM(plays) AS plays, SUM(seconds) AS seconds FROM listening
-             WHERE user_id = ?1 AND day >= ?2 GROUP BY video_id) l
+             WHERE user_id = ?1 AND day >= ?2 AND day <= ?3 GROUP BY video_id) l
        JOIN history h ON h.user_id = ?1 AND h.video_id = l.video_id
        WHERE l.plays > 0 ORDER BY l.plays DESC, l.seconds DESC, h.played_at DESC LIMIT ${TOP}`
-    ).bind(user, start),
+    ).bind(user, start, end),
   ]);
   return { ...totals.results[0], ...since.results[0], days: days.results, top: top.results };
 }

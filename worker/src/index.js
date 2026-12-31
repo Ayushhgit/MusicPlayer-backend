@@ -82,7 +82,7 @@ const PERSONAL = [
   ["GET", "/history/stats", ({ db, user }) => library.totals(db, user)],
   ["POST", "/history", ({ db, user, body }) => library.logPlay(db, user, library.toSong(body)).then(() => OK)],
   ["POST", "/listening", ({ db, user, body }) => saveListening(db, user, body).then(() => OK)],
-  ["GET", "/stats", ({ db, user, params }) => stats(db, user, params.get("from"))],
+  ["GET", "/stats", ({ db, user, params }) => stats(db, user, params.get("from"), params.get("to"))],
   ["GET", "/taste", ({ db, user }) => loadTaste(db, user)],
   ["POST", "/taste", ({ db, user, body }) => saveTaste(db, user, body).then(() => OK)],
 
