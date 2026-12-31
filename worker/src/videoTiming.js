@@ -40,21 +40,23 @@ export function timingWithout(sections, duration) {
   return pieces.length ? { length: song, pieces } : null;
 }
 
-/** The timing of a video by what people marked, or null. Only the start of the ID's hash is sent. */
+/**
+ * The timing of a video by what people marked, or null. Throws when SponsorBlock doesn't
+ * answer, which isn't the same. Only the start of the ID's hash is sent.
+ */
 export async function markedTiming(videoId, duration) {
   if (!/^[\w-]{11}$/.test(videoId ?? "") || !duration) return null;
   const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(videoId));
   const prefix = Array.from(new Uint8Array(digest).slice(0, 3), (b) => b.toString(16).padStart(2, "0")).join("").slice(0, 5);
-  try {
-    const videos = await getJson(`${SPONSORBLOCK}${prefix}?category=music_offtopic`, { timeout: 4000 });
-    const segments = (videos.find((video) => video.videoID === videoId)?.segments ?? []).filter(
-      // Marked before the video was replaced by a longer or shorter one.
-      (s) => s.votes >= 0 && (!s.videoDuration || Math.abs(s.videoDuration - duration) <= 3)
-    );
-    return segments.length ? timingWithout(segments.map((s) => s.segment), duration) : null;
-  } catch {
-    return null; // 404 when nothing is marked, and lyrics can do without
-  }
+  const videos = await getJson(`${SPONSORBLOCK}${prefix}?category=music_offtopic`, { timeout: 4000 }).catch((error) => {
+    if (error.status === 404) return []; // nothing is marked
+    throw error;
+  });
+  const segments = (videos.find((video) => video.videoID === videoId)?.segments ?? []).filter(
+    // Marked before the video was replaced by a longer or shorter one.
+    (s) => s.votes >= 0 && (!s.videoDuration || Math.abs(s.videoDuration - duration) <= 3)
+  );
+  return segments.length ? timingWithout(segments.map((s) => s.segment), duration) : null;
 }
 
 /** Move lines timed for the song to where they are in the video. Lines the video leaves out are dropped. */

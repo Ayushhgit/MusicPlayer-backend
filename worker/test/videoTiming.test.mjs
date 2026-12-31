@@ -36,11 +36,13 @@ test("puts lyrics in step with a music video", async (t) => {
   const hash = createHash("sha256").update(id).digest("hex");
   let entries = [];
   let marked = null;
+  let down = false;
   const asked = [];
   t.mock.method(globalThis, "fetch", async (url) => {
     asked.push(String(url));
     if (!String(url).startsWith("https://sponsor.ajay.app/")) return Response.json(entries);
     assert.ok(String(url).includes(`/${hash.slice(0, 5)}?`)); // never the ID itself
+    if (down) return new Response("", { status: 503 });
     return marked ? Response.json([{ videoID: "other", segments: [] }, { videoID: id, segments: marked }]) : new Response("", { status: 404 });
   });
   const find = (more) => findLyrics("Artist - Song (Official Video)", "Artist", "3:30", { far: true, video: id, ...more });
@@ -48,6 +50,13 @@ test("puts lyrics in step with a music video", async (t) => {
   // An entry with the video's length that was copied from the song's timing: early by the intro.
   entries = [entry(1, 210), entry(2, 180)];
   assert.deepEqual([(await find()).lines[0].time, (await find()).sure], [10, false]);
+  // Nothing marked is an answer. No answer may mean the lyrics are early.
+  assert.equal((await find()).partial, undefined);
+  t.mock.method(console, "error", () => {});
+  down = true;
+  assert.deepEqual([(await find()).lines[0].time, (await find()).partial], [10, true]);
+  assert.equal((await find({ song: "180", map: "0,25,180" })).partial, undefined);
+  down = false;
   marked = [{ segment: [0, 20], votes: 2, videoDuration: 210 }, { segment: [200, 210], votes: 0, videoDuration: 0 }];
   assert.deepEqual([(await find()).lines[0].time, (await find()).sure], [30, true]);
   marked[0].videoDuration = 150; // marked for another cut

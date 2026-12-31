@@ -6,7 +6,7 @@ It keeps everyone's liked songs, playlists, history and listening stats, and han
 
 ## Accounts
 
-People sign in with Google, through Firebase (project `sora-music-4d739`). The app opens `/sign-in` in a browser the listener picks. That leads to Google and back to `/signed-in`, which opens the app with a code; `src/accounts.js` has the steps. The Google and Firebase details in `src/signInPage.js` are public by design. Google must be on under Authentication in the Firebase console, and `https://<this Worker>/signed-in` must be among the redirect URIs of the project's web client in the Google Cloud console.
+People sign in with Google, through Firebase (project `sora-music-4d739`). The app opens `/sign-in` in a browser the listener picks. That leads to Google and back to `/signed-in`, which opens the app with a code; `src/accounts.js` has the steps. In a computer's browser the page shows the code instead, to type in Sora there. Ten wrong codes end a sign-in. The Google and Firebase details in `src/signInPage.js` are public by design. Google must be on under Authentication in the Firebase console, and `https://<this Worker>/signed-in` must be among the redirect URIs of the project's web client in the Google Cloud console.
 
 Everything is stored per person in D1. The app key only says that a request comes from the app; the session token says who it is for.
 
@@ -17,6 +17,14 @@ npx cf d1 query <database id> --sql "UPDATE users SET email = ? WHERE id = 1 AND
 ```
 
 Until then, old versions of the app keep working with those songs.
+
+## When an answer gets lost
+
+Apps send things again when they didn't hear back, and one account may be used on two devices:
+
+- `POST /listening` counts a batch once by its `id`, remembered for 30 days. Bad entries are left out; only something that isn't a batch gets a 422.
+- `POST /collections` takes an optional `request_id`. The same one returns the playlist made the first time.
+- `GET /lyrics` has `partial: true` when LRCLIB or SponsorBlock didn't answer everything. Don't keep those for more than an hour. The server itself keeps no lyrics.
 
 ## If songs stop playing
 
@@ -45,4 +53,4 @@ npx cf deploy --secrets-file .env.secrets.json
 - `GEMINI_API_KEY`: for song ideas when YouTube Music doesn't answer.
 - `YOUTUBE_API_KEY`: YouTube Data API v3, for the backup search (100 a day) when YouTube refuses the phone's own.
 
-After adding a file to `migrations/`, run `npx cf d1 migrations apply <database id>`. `npx cf d1 list` shows the ID.
+After adding a file to `migrations/`, and before deploying the code that needs it, run `npx cf d1 migrations apply <database id>`. `npx cf d1 list` shows the ID.

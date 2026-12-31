@@ -50,9 +50,13 @@ export async function romanize(env, lines) {
 /** The same for lyrics as findLyrics returns them. */
 export async function romanizeLyrics(env, lyrics) {
   const plain = lyrics.plain.split("\n");
-  const converted = await romanize(env, [...lyrics.lines.map((line) => line.text), ...plain]);
+  const texts = [...lyrics.lines.map((line) => line.text), ...plain];
+  const converted = await romanize(env, texts);
+  // Unchanged although there was something to convert, so worth another try later.
+  const failed = converted === texts && texts.some((text) => OTHER_SCRIPT.test(text));
   return {
     ...lyrics,
+    ...(failed && { partial: true }),
     lines: lyrics.lines.map((line, index) => ({ ...line, text: converted[index] })),
     plain: converted.slice(lyrics.lines.length).join("\n"),
   };

@@ -68,6 +68,54 @@ test("picks the timing that fits", () => {
   assert.deepEqual(pickBest([copy, timed(200, 10, "again"), studio, own], 200, video), { item: own, synced: true, sure: true });
 });
 
+test("is only sure of lyrics when the artist and the title fit", async (t) => {
+  let results = [];
+  t.mock.method(globalThis, "fetch", async () => Response.json(results));
+  const entry = (trackName, artistName, duration = 200) => ({ ...timed(duration, 10, `${trackName}:${artistName}:${duration}`), trackName, artistName, plainLyrics: `${trackName} by ${artistName}` });
+  const find = async (title, channel, ...entries) => {
+    results = entries;
+    const { sure, plain } = await findLyrics(title, channel, "3:20");
+    return [plain, sure];
+  };
+
+  // Songs that fit, from artists and labels.
+  for (const [title, channel, track, artist] of [
+    ["The Weeknd - Blinding Lights (Official Video)", "TheWeekndVEVO", "Blinding Lights", "The Weeknd"],
+    ["Hello", "Adele - Topic", "Hello", "Adele"],
+    ["Black Sabbath", "Black Sabbath - Topic", "Black Sabbath", "Black Sabbath"],
+    ["The Who - My Generation", "Some Uploads", "My Generation", "The Who"],
+    ["U2 - One (Official Music Video)", "U2VEVO", "One", "U2"],
+    ["Tum Hi Ho | Arijit Singh | Aashiqui 2 | Mithoon", "T-Series", "Tum Hi Ho", "Mithoon, Arijit Singh"],
+    ["Arijit Singh: Tum Hi Ho Full Video Song With Lyrics", "T-Series", "Tum Hi Ho", "Arijit Singh"],
+    ["Khuda Jaane - Full Song | Bachna Ae Haseeno | KK | Shilpa Rao", "YRF", "Khuda Jaane", "KK"],
+    ["Raataan Lambiyan Shershaah Sidharth Kiara Jubin Nautiyal", "Sony Music India", "Raataan Lambiyan", "Jubin Nautiyal"],
+    ["Seedhe Maut - Nanchaku ft MC STΔN | Official Video", "Seedhe Maut", "Nanchaku", "Seedhe Maut"],
+    ["KR$NA - Saza-E-Maut ft. Raftaar", "KR$NA", "Saza-E-Maut", "Krsna"],
+    ["Brown Munde - AP Dhillon | Gurinder Gill", "Run-Up Records", "Brown Munde", "AP Dhillon"],
+    ["तुम ही हो | अरिजीत सिंह", "T-Series", "तुम ही हो", "अरिजीत सिंह"],
+  ]) {
+    assert.deepEqual(await find(title, channel, entry(track, artist)), [`${track} by ${artist}`, true], title);
+  }
+
+  // Common words say nothing about the artist, and neither does a word of the title.
+  assert.equal((await find("The Weeknd - Save Your Tears", "TheWeekndVEVO", entry("Save Your Tears", "The Killers")))[1], false);
+  assert.equal((await find("Love Story", "Taylor Swift", entry("Love Story", "Love Unlimited")))[1], false);
+  assert.equal((await find("Mere Gully Mein | Divine", "Zee Music", entry("Mere Gully Mein", "Roxy Music")))[1], false);
+  // By its length alone, a song may be shown but not trusted.
+  assert.deepEqual(await find("Kesariya | Brahmastra", "Sony", entry("Kesariya", "Pritam")), ["Kesariya by Pritam", false]);
+  assert.deepEqual(await find("Can I Call You Tonight", "Dayglow", entry("You", "Someone")), ["", false]);
+  // One word of the title isn't the title.
+  assert.equal((await find("Dua Lipa - Love Again", "Dua Lipa", entry("Love", "Dua Lipa")))[1], false);
+  assert.deepEqual(
+    await find("Dua Lipa - Love Again", "Dua Lipa", entry("Love", "Dua Lipa"), entry("Love Again", "Dua Lipa", 201)),
+    ["Love Again by Dua Lipa", true]
+  );
+  assert.deepEqual(
+    await find("Dua Lipa - Love Again", "Dua Lipa", entry("Love Again", "Someone"), entry("Love Again", "Dua Lipa", 202)),
+    ["Love Again by Dua Lipa", true]
+  );
+});
+
 test("copes when the lyrics site is busy", async (t) => {
   t.mock.method(console, "error", () => {});
   t.mock.timers.enable({ apis: ["setTimeout"] });
@@ -86,7 +134,7 @@ test("copes when the lyrics site is busy", async (t) => {
 
   answers.push(busy, () => Response.json([timed(200, 10), timed(180, 10)]));
   const lyrics = await find();
-  assert.deepEqual([lyrics.synced, lyrics.sure, lyrics.lines.length], [true, false, 5]);
+  assert.deepEqual([lyrics.synced, lyrics.sure, lyrics.lines.length, lyrics.partial], [true, false, 5, undefined]);
   assert.equal(fetch.mock.callCount(), 2);
 
   await assert.rejects(find(), { status: 503 }); // not "no lyrics"
@@ -95,6 +143,9 @@ test("copes when the lyrics site is busy", async (t) => {
   const other = () => Response.json([timed(180, 10)]);
   answers.push(other, other, other, other);
   assert.equal((await find()).synced, false);
+  answers.length = 0;
+  answers.push(other, () => new Response("", { status: 500 }), other, other);
+  assert.equal((await find()).partial, true); // there may be better ones
   answers.length = 0;
   answers.push(other, other, other, other);
   assert.deepEqual((await find({ far: true })).lines[0], { time: 10, text: "line one" });

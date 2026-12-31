@@ -16,12 +16,32 @@ const login = answer.get("state") ?? "";
 const message = document.querySelector("p");
 const link = document.querySelector("a");
 const note = document.querySelector("small");
+// Phones asking for desktop pages say they are Linux, but have a touch screen.
+const onPhone = /Android|iPhone|iPad/.test(navigator.userAgent) || (/Linux/.test(navigator.userAgent) && navigator.maxTouchPoints > 0);
 const show = (text, label, href) => {
   message.textContent = text;
   link.textContent = label;
   link.href = href;
   link.hidden = false;
 };
+
+function showCode(text) {
+  const code = document.querySelector("output");
+  const copy = document.querySelector("button");
+  message.textContent = "You're signed in. Type this code in Sora on your computer.";
+  code.textContent = text;
+  code.hidden = copy.hidden = false;
+  note.textContent = "Only type it in Sora. Don't send it to anyone.";
+  copy.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      copy.textContent = "Copied";
+    } catch {
+      getSelection().selectAllChildren(code);
+      note.textContent = "Couldn't copy the code. It's selected now, so press Ctrl+C.";
+    }
+  };
+}
 
 async function post(url, body, problem) {
   const response = await fetch(url, {
@@ -40,12 +60,16 @@ try {
     returnSecureToken: true,
   }, "Google sign-in failed");
   const { code } = await post("/auth/approve", { login, token: idToken });
-  // Useless to any other app that would take it, see accounts.js.
-  const back = "sora-music://signed-in?code=" + code;
-  show("You're signed in.", "Open Sora", back);
-  const short = code.slice(0, 10).toUpperCase();
-  note.textContent = "If Sora doesn't open, tap Enter code there and type " + short.slice(0, 5) + " " + short.slice(5);
-  location.href = back; // some browsers wait for a tap
+  const short = code.slice(0, 5).toUpperCase() + " " + code.slice(5, 10).toUpperCase();
+  if (onPhone) {
+    // Useless to any other app that would take it, see accounts.js.
+    const back = "sora-music://signed-in?code=" + code;
+    show("You're signed in.", "Open Sora", back);
+    note.textContent = "If Sora doesn't open, tap Enter code there and type " + short;
+    location.href = back; // some browsers wait for a tap
+  } else {
+    showCode(short);
+  }
 } catch (error) {
   show(error.message, "Try again", "/sign-in?login=" + encodeURIComponent(login));
 }
@@ -65,15 +89,19 @@ function page(text, code) {
     justify-content: flex-end; max-width: 460px; margin-inline: auto; }
   h1 { font-size: 44px; line-height: 1.05; letter-spacing: -0.02em; margin: 0 0 12px; }
   p { margin: 0 0 28px; min-height: 2.9em; }
-  a { font-weight: 700; text-align: center; text-decoration: none; border-radius: 32px; line-height: 64px; color: #8fc3ee; background: #10263a; }
+  a, button { font: inherit; font-weight: 700; text-align: center; text-decoration: none; border: 0; border-radius: 32px; line-height: 64px;
+    color: #8fc3ee; background: #10263a; cursor: pointer; }
+  output { font: 700 44px/1.2 ui-monospace, Consolas, monospace; margin: 0 0 28px; user-select: all; }
   small { font-size: 16px; min-height: 3em; margin-top: 20px; }
-  a[hidden] { display: none; }
-  a:focus-visible { outline: 3px solid #fff3d6; outline-offset: 3px; }
+  [hidden] { display: none; }
+  a:focus-visible, button:focus-visible { outline: 3px solid #fff3d6; outline-offset: 3px; }
 </style>
 </head>
 <body>
 <h1>Sign in to Sora</h1>
 <p role="status">${text}</p>
+<output hidden></output>
+<button type="button" hidden>Copy</button>
 <a hidden></a>
 <small></small>
 ${code ? `<script type="module" nonce="${nonce}">${code}</script>` : ""}

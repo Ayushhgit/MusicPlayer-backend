@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { mock, test } from "node:test";
+import { runInNewContext } from "node:vm";
 
 import { approveLogin, readIdToken } from "../src/accounts.js";
 import worker from "../src/index.js";
@@ -55,7 +56,9 @@ function setup() {
       VALUES (1, 'old________', 'Old', 'A', '', '3:00');
     INSERT INTO history (video_id, title, channel, thumbnail, duration, play_count) VALUES ('old________', 'Old', 'A', '', '3:00', 7);`);
   raw.exec(migration("0002_accounts"));
-  raw.exec("UPDATE users SET email = 'owner@example.com' WHERE id = 1");
+  raw.exec("UPDATE users SET email = 'owner@example.com', last_batch = 'before' WHERE id = 1");
+  raw.exec("INSERT INTO logins (id, secret_hash, created_at) VALUES ('waiting', 'x', 1)");
+  raw.exec(migration("0003_retries"));
   const env = { DB: d1(raw), APP_API_KEY: "key" };
   const call = async (method, path, { token, body, headers } = {}) => {
     const response = await worker.fetch(
@@ -87,6 +90,23 @@ test("the owner's songs wait for their email, and nobody else sees them", async 
   assert.equal((await call("GET", "/playlist", owner)).results[0].title, "Old");
   assert.equal((await call("GET", "/collections", owner)).results[0].song_count, 1);
   assert.equal((await signIn("owner@example.com")).user.id, 1, "and again later");
+});
+
+test("the database keeps everything when it learns about retries", async () => {
+  const { raw, call, signIn } = setup();
+  const count = (table) => raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n;
+  for (const table of ["users", "logins", "liked", "playlists", "playlist_songs", "history", "listening"]) {
+    assert.equal(count(table), 1, table);
+  }
+  assert.deepEqual({ ...raw.prepare("SELECT id, name, user_id, request_id FROM playlists").get() }, { id: 1, name: "Mine", user_id: 1, request_id: null });
+  assert.equal(raw.prepare("SELECT tries FROM logins").get().tries, 0);
+  assert.deepEqual(raw.prepare("PRAGMA foreign_key_check").all(), []);
+
+  // The batch the old server saved last still counts once.
+  const owner = await signIn("owner@example.com");
+  const entry = { ...song("a"), day: "2026-01-05", seconds: 60, plays: 1 };
+  await call("POST", "/listening", { ...owner, body: { id: "before", entries: [entry] } });
+  assert.equal((await call("GET", "/stats", owner)).seconds, 0);
 });
 
 test("people can't reach each other's playlists", async () => {
@@ -124,6 +144,31 @@ test("a login works once, and only with the secret, the code and the key", async
   assert.equal((await call("GET", "/playlist", { token })).status, 200);
   await call("DELETE", "/auth/session", { token });
   assert.equal((await call("GET", "/playlist", { token })).status, 403);
+});
+
+test("says when a code is wrong, and ends the login after ten", async () => {
+  const { call, env } = setup();
+  const who = async () => ({ id: "g", email: "a@example.com" });
+  const start = async () => {
+    const { id, secret } = await call("POST", "/auth/start", { body: {} });
+    const { code } = await approveLogin(env.DB, { login: id }, who);
+    return { finish: (more) => call("POST", "/auth/finish", { body: { login: id, secret, code, ...more } }) };
+  };
+
+  const one = await start();
+  for (let i = 0; i < 9; i++) {
+    const { status, detail } = await one.finish({ code: "wrong" });
+    assert.deepEqual([status, detail], [410, "That code isn't right. Check it and try again."]);
+  }
+  // Without the secret nothing is said, and nobody can use up someone else's tries.
+  for (let i = 0; i < 3; i++) assert.match((await one.finish({ secret: "x" })).detail, /took too long/);
+  assert.equal((await one.finish()).status, 200);
+
+  const two = await start();
+  const answers = await Promise.all(Array.from({ length: 12 }, () => two.finish({ code: "wrong" })));
+  assert.equal(answers.filter(({ detail }) => /isn't right/.test(detail)).length, 9);
+  assert.equal(answers.filter(({ detail }) => /Too many/.test(detail)).length, 1);
+  assert.match((await two.finish()).detail, /took too long/);
 });
 
 test("a login that took too long is refused", async () => {
@@ -170,13 +215,64 @@ test("adds up listening, once per batch, and per person", async () => {
   assert.equal((await call("GET", "/stats", owner)).since, null);
 });
 
-test("refuses listening that makes no sense", async () => {
+test("counts batches once when two devices take turns or send at the same time", async () => {
+  const { raw, call, signIn } = setup();
+  const friend = await signIn("friend@example.com");
+  const owner = await signIn("owner@example.com");
+  const send = (id, who = friend) =>
+    call("POST", "/listening", { ...who, body: { id, entries: [{ ...song("a"), day: "2026-01-05", seconds: 10, plays: 1 }] } });
+  for (const id of ["phone", "laptop", "phone", "laptop"]) await send(id);
+  await Promise.all([send("both"), send("both"), send("both")]);
+  const { seconds, plays } = await call("GET", "/stats", friend);
+  assert.deepEqual([seconds, plays], [30, 3]);
+  assert.equal((await call("GET", "/history/most-played", friend)).results[0].play_count, 3);
+  await send("phone", owner); // someone else's with the same ID
+  assert.equal((await call("GET", "/stats", owner)).seconds, 10);
+
+  const ids = () => raw.prepare("SELECT id FROM listening_batches ORDER BY id").all().map((row) => row.id);
+  mock.timers.enable({ apis: ["Date"], now: Date.now() + 31 * 24 * 60 * 60 * 1000 });
+  await send("later");
+  mock.timers.reset();
+  assert.deepEqual(ids(), ["later"]);
+});
+
+test("leaves out listening that makes no sense, and keeps the rest", async () => {
   const { call, signIn } = setup();
   const friend = await signIn("friend@example.com");
-  const send = (entry) => call("POST", "/listening", { ...friend, body: { id: "1", entries: [entry] } }).then((r) => r.status);
-  assert.equal(await send({ ...song("a"), day: "2999-01-01", seconds: 1 }), 422);
-  assert.equal(await send({ ...song("a"), seconds: 1 }), 422);
-  assert.equal(await send({ day: "2026-01-01" }), 422);
+  const send = (body) => call("POST", "/listening", { ...friend, body }).then((r) => r.status);
+  const good = { ...song("a"), day: "2026-01-05", seconds: 10, plays: 1 };
+  const bad = [
+    { ...good, day: "2999-01-01" }, { ...good, day: undefined }, { ...good, day: "2026-13-01" }, { ...good, day: "2026-02-31" },
+    { ...good, day: ["2026-01-05"] }, { ...good, video_id: "x" }, { ...good, title: { toString: 1 } }, { day: "2026-01-05" }, null, 7,
+  ];
+  assert.equal(await send({ id: "1", entries: [...bad, good, { ...good, at: "nonsense" }] }), 200);
+  assert.equal((await call("GET", "/stats", friend)).seconds, 20);
+  assert.equal(await send({ id: "2", entries: bad }), 200);
+
+  for (const body of [{ entries: [good] }, { id: 5, entries: [good] }, { id: "3" }, { id: "3", entries: Array(201).fill(good) }]) {
+    assert.equal(await send(body), 422);
+  }
+  assert.equal((await call("GET", "/stats", friend)).seconds, 20);
+});
+
+test("makes a playlist once, however often it is asked", async () => {
+  const { call, signIn } = setup();
+  const owner = await signIn("owner@example.com");
+  const friend = await signIn("friend@example.com");
+  const make = (body, who = friend) => call("POST", "/collections", { ...who, body: { name: "Run", songs: [song("a"), song("b")], ...body } });
+  const [{ collection }, ...again] = await Promise.all([1, 2, 3].map(() => make({ request_id: "r1" })));
+  assert.deepEqual(again.map((r) => [r.status, r.collection.id]), [[200, collection.id], [200, collection.id]]);
+
+  // What happened to it since stays.
+  await call("DELETE", `/collections/${collection.id}/songs/a__________`, friend);
+  await make({ request_id: "r1" });
+  assert.equal((await call("GET", `/collections/${collection.id}/songs`, friend)).results.length, 1);
+
+  assert.notEqual((await make({ request_id: "r1" }, owner)).collection.id, collection.id);
+  await make({});
+  await make({});
+  assert.equal((await call("GET", "/collections", friend)).results.length, 3);
+  for (const request_id of ["", 5, "x".repeat(101)]) assert.equal((await make({ request_id })).status, 422);
 });
 
 test("taste comes along, and deleting an account takes everything with it", async () => {
@@ -184,13 +280,14 @@ test("taste comes along, and deleting an account takes everything with it", asyn
   const owner = await signIn("owner@example.com");
   assert.equal((await call("GET", "/taste", owner)).taste, null);
   await call("POST", "/taste", { ...owner, body: { taste: { songs: {} } } });
+  await call("POST", "/listening", { ...owner, body: { id: "1", entries: [] } });
   assert.deepEqual((await call("GET", "/taste", owner)).taste, { songs: {} });
   const friend = await signIn("friend@example.com");
   await call("POST", "/playlist", { ...friend, body: song("a") });
 
   assert.equal((await call("DELETE", "/account", owner)).status, 200);
   assert.equal((await call("GET", "/playlist", owner)).status, 403);
-  for (const table of ["playlists", "playlist_songs", "history", "listening", "tastes"]) {
+  for (const table of ["playlists", "playlist_songs", "history", "listening", "listening_batches", "tastes"]) {
     assert.equal(raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0, table);
   }
   assert.equal((await call("GET", "/playlist", friend)).results.length, 1);
@@ -210,6 +307,40 @@ test("a login link leads to Google and back to this server", async () => {
   assert.equal(wrong.status, 200);
   assert.doesNotMatch(await wrong.text(), /alert/);
   assert.match(await (await get("/signed-in")).text(), /auth\/approve/);
+});
+
+test("the page opens the app on phones, and shows the code on computers", async () => {
+  const html = await (await worker.fetch(new Request("https://sora.test/signed-in"), {})).text();
+  const script = html.match(/<script[^>]*>(.*)<\/script>/s)[1];
+  /** Run the page's script the way this browser would. */
+  const open = async (userAgent, maxTouchPoints = 0) => {
+    const elements = {};
+    const location = { hash: "#access_token=t&state=s", pathname: "/signed-in", origin: "https://sora.test", href: "" };
+    const copied = [];
+    await runInNewContext(`(async () => {${script}})()`, {
+      URLSearchParams, location, history: { replaceState() {} },
+      document: { querySelector: (name) => (elements[name] ??= { hidden: true, textContent: "" }) },
+      navigator: { userAgent, maxTouchPoints, clipboard: { writeText: async (text) => copied.push(text) } },
+      fetch: async (url) => Response.json(url === "/auth/approve" ? { code: "0123456789abcdef" } : { idToken: "i" }),
+    });
+    return { ...elements, location, copied };
+  };
+
+  const linux = "Mozilla/5.0 (X11; Linux x86_64) Chrome/140.0";
+  for (const page of [await open("Mozilla/5.0 (Linux; Android 15) Chrome/140.0 Mobile"), await open(linux, 5)]) {
+    assert.equal(page.location.href, "sora-music://signed-in?code=0123456789abcdef");
+    assert.equal(page.a.hidden, false);
+    assert.match(page.small.textContent, /type 01234 56789$/);
+    assert.equal(page.output, undefined);
+  }
+  for (const page of [await open("Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/140.0", 10), await open(linux)]) {
+    assert.equal(page.location.href, "");
+    assert.equal(page.a.hidden, true);
+    assert.match(page.p.textContent, /Type this code in Sora on your computer/);
+    assert.deepEqual([page.output.textContent, page.output.hidden, page.button.hidden], ["01234 56789", false, false]);
+    await page.button.onclick();
+    assert.deepEqual([page.copied, page.button.textContent], [["01234 56789"], "Copied"]);
+  }
 });
 
 test("only takes real, current tokens for this app", async () => {

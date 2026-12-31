@@ -105,14 +105,20 @@ export async function playlistSongs(db, user, id) {
   return all(db.prepare(`SELECT ${SONG} FROM playlist_songs WHERE playlist_id = ? ORDER BY id`).bind(id));
 }
 
-/** Create a playlist, optionally filled with songs. Either all of it is saved or none. */
-export async function createPlaylist(db, user, { name, description = "", songs = [] }) {
+/**
+ * Create a playlist, optionally filled with songs. Either all of it is saved or none. The app
+ * sends the same `request_id` when it didn't hear back, and gets the playlist made before.
+ */
+export async function createPlaylist(db, user, { name, description = "", songs = [], request_id: request = null }) {
   const title = toName(name);
   if (!Array.isArray(songs) || songs.length > MAX_SONGS) throw new HttpError(422, "Too many songs");
-  const [created] = await db.batch([
+  if (request !== null && (typeof request !== "string" || !request || request.length > 100)) {
+    throw new HttpError(422, "That request ID isn't valid");
+  }
+  const statements = [
     db
-      .prepare("INSERT INTO playlists (user_id, name, description) VALUES (?, ?, ?) RETURNING id, name")
-      .bind(user, title, String(description).slice(0, 1000)),
+      .prepare("INSERT INTO playlists (user_id, name, description, request_id) VALUES (?, ?, ?, ?) RETURNING id, name")
+      .bind(user, title, String(description).slice(0, 1000), request),
     db
       .prepare(
         `INSERT OR IGNORE INTO playlist_songs (playlist_id, ${SONG})
@@ -121,8 +127,17 @@ export async function createPlaylist(db, user, { name, description = "", songs =
          FROM json_each(?) ORDER BY key`
       )
       .bind(JSON.stringify(songs.map(toSong))),
-  ]);
-  return created.results[0];
+  ];
+  try {
+    const [created] = await db.batch(statements);
+    return created.results[0];
+  } catch (error) {
+    // The database refuses a second one with this ID, and then saves nothing.
+    const earlier =
+      request && (await db.prepare("SELECT id, name FROM playlists WHERE user_id = ? AND request_id = ?").bind(user, request).first());
+    if (!earlier) throw error;
+    return earlier;
+  }
 }
 
 export async function renamePlaylist(db, user, id, name) {

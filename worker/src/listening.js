@@ -4,16 +4,26 @@ import { toSong } from "./library.js";
 const DAY = 24 * 60 * 60 * 1000;
 const MAX_ENTRIES = 200;
 const TOP = 500; // songs sent for the stats; the app sorts out artists itself
-const isDay = (text) => /^\d{4}-\d\d-\d\d$/.test(text ?? "");
+const BATCHES_KEPT = 30 * DAY;
+/** Whether this is a day like "2026-01-31", and one that exists. */
+const isDay = (text) =>
+  typeof text === "string" && /^\d{4}-\d\d-\d\d$/.test(text) && new Date(Date.parse(text) || 0).toISOString().startsWith(text);
 const whole = (value, max) => Math.min(Math.max(Math.round(Number(value)) || 0, 0), max);
 
+/** An entry as it gets stored, or null for one that makes no sense. */
 function toEntry(input, now) {
+  let song;
+  try {
+    song = toSong(input);
+  } catch {
+    return null;
+  }
   const time = Date.parse(input?.at);
   const day = isDay(input?.day) ? Date.parse(input.day) : NaN;
   // A phone with a wrong clock shouldn't be able to put music in the future.
-  if (!(day <= now + DAY)) throw new HttpError(422, "Listening needs a day");
+  if (!(day <= now + DAY)) return null;
   return {
-    ...toSong(input),
+    ...song,
     day: input.day,
     seconds: whole(input.seconds, DAY / 1000),
     plays: whole(input.plays, 1000),
@@ -23,13 +33,15 @@ function toEntry(input, now) {
 
 /**
  * Save what was heard: { id, entries: [{ ...song, day, seconds, plays, at }] }. The phone
- * sends a batch again when it didn't hear back, so the ID of the last one is remembered.
+ * sends a batch again when it didn't hear back, so the IDs of recent ones are remembered.
+ * Bad entries are left out, since refusing the batch would lose the good ones too.
  */
 export async function saveListening(db, user, { id, entries }, now = Date.now()) {
   if (typeof id !== "string" || !id || id.length > 100) throw new HttpError(422, "Listening needs an ID");
   if (!Array.isArray(entries) || entries.length > MAX_ENTRIES) throw new HttpError(422, "Too much at once");
-  const json = JSON.stringify(entries.map((entry) => toEntry(entry, now)));
-  const isNew = "(SELECT last_batch FROM users WHERE id = ?1) IS NOT ?3";
+  const json = JSON.stringify(entries.map((entry) => toEntry(entry, now)).filter(Boolean));
+  const isNew = "NOT EXISTS (SELECT 1 FROM listening_batches WHERE user_id = ?1 AND id = ?3)";
+  // All of this happens at once, so the same batch arriving twice together counts once too.
   await db.batch([
     db.prepare(
       `INSERT INTO listening (user_id, day, video_id, seconds, plays)
@@ -48,7 +60,8 @@ export async function saveListening(db, user, { id, entries }, now = Date.now())
          duration = excluded.duration, play_count = play_count + excluded.play_count,
          played_at = MAX(played_at, excluded.played_at)`
     ).bind(user, json, id),
-    db.prepare("UPDATE users SET last_batch = ? WHERE id = ?").bind(id, user),
+    db.prepare("INSERT OR IGNORE INTO listening_batches (user_id, id, created_at) VALUES (?, ?, ?)").bind(user, id, now),
+    db.prepare("DELETE FROM listening_batches WHERE created_at < ?").bind(now - BATCHES_KEPT),
   ]);
 }
 

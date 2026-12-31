@@ -82,14 +82,81 @@ const IN_STEP = 8; // seconds two versions can differ and still roughly share ti
 
 const difference = (item, duration) => (duration ? Math.abs((item.duration || 0) - duration) : 0);
 
-/** Whether a search result is the song in the video, going by its names and length. */
-function isSameSong(item, videoWords, duration) {
-  const track = wordsOf(cleanTitle(item.trackName ?? ""));
-  if (!track.length || !track.every((word) => videoWords.has(word))) return false;
+// Words that say nothing about who an artist is, since any title or label may have them.
+const COMMON = new Set(
+  ("the and you your for from with are was not all but his her him she they them this that what who when how our out " +
+    "one feat music official video audio lyrics song songs records series company entertainment films movies channel").split(" ")
+);
+// Words in a video's title that aren't in the name of the song.
+const FILLER = new Set(
+  "official music video audio lyric lyrics full song title track hd hq 4k 8k mv visualizer visualiser remastered".split(" ")
+);
+const TITLE_PARTS = /\s+[-–—]\s+|:\s|[|()[\]{}【】]/;
+const NAMES = /\s+[-–—]\s+|:\s|[|()[\]{}【】,;&/]|\s+(?:x|and|feat\.?|ft\.?)\s+/i;
+
+const tellsApart = (word) => word.length > 2 && !COMMON.has(word);
+
+/** What a video's title and channel have to compare songs with. */
+function readVideo(title, channel) {
+  const artist = cleanArtist(channel);
+  return {
+    words: wordsOf(`${title} ${artist}`),
+    parts: title.replace(BRACKETED_NOISE, " ").replace(FEATURING, " ").split(TITLE_PARTS).map(wordsOf),
+    names: new Set([...title.split(NAMES), artist].map((name) => wordsOf(name).join(" "))),
+  };
+}
+
+/** Whether a video names this artist, other than by words that belong to the song's title. */
+function isNamed(artist, track, { words, names }) {
+  const others = [...words];
+  for (const word of track) if (others.includes(word)) others.splice(others.indexOf(word), 1);
+  const has = (word) => others.includes(word);
   return (
-    wordsOf(item.artistName ?? "").some((word) => word.length > 2 && videoWords.has(word)) ||
-    (duration > 0 && difference(item, duration) <= 3)
+    artist.some((word) => tellsApart(word) && has(word)) ||
+    // Names like "KK" or "The Who" have to be there as they are.
+    (artist.length > 0 && artist.every(has) && names.has(artist.join(" "))) ||
+    // Some entries have the artist in their title too.
+    (artist.length > 1 && artist.some(tellsApart) && artist.every((word) => words.includes(word)))
   );
+}
+
+/**
+ * The search results that fit a video best: { items, certain }. A title has to be in the
+ * video's, and the artist too, or else the length has to be one of `lengths`. It is only
+ * `certain` with the artist, and a title that is more than a word out of a longer one.
+ */
+function sameSongs(results, video, lengths) {
+  const songs = results
+    .filter((item) => item.syncedLyrics || item.plainLyrics)
+    .map((item) => ({ item, track: wordsOf(cleanTitle(item.trackName ?? "")), artist: wordsOf(item.artistName ?? "") }))
+    .filter(({ track }) => track.length && track.every((word) => video.words.includes(word)));
+  const artists = new Set(
+    songs
+      .flatMap(({ item }) => (item.artistName ?? "").split(NAMES).map(wordsOf))
+      .filter((name) => name.some(tellsApart) && name.every((word) => video.words.includes(word)))
+      .flat()
+  );
+
+  const matches = songs.flatMap(({ item, track, artist }) => {
+    const named = isNamed(artist, track, video);
+    const fits = lengths.some((length) => length > 0 && difference(item, length) <= 3);
+    if (!named && !(fits && track.some((word) => !COMMON.has(word)))) return [];
+    // How much of a part of the video's title this is, apart from artists and "full video".
+    const covers = video.parts.map((part) => {
+      const name = part.filter((word) => track.includes(word) || !(artists.has(word) || FILLER.has(word)));
+      return name.length ? name.filter((word) => track.includes(word)).length / name.length : 0;
+    });
+    const cover = Math.max(...covers);
+    // Several words in a row are no accident, however much else is in the title.
+    const inARow =
+      track.filter(tellsApart).length > 1 && video.parts.some((part) => ` ${part.join(" ")} `.includes(` ${track.join(" ")} `));
+    return { item, cover, certain: named && (cover > 0.5 || inARow) };
+  });
+
+  const certain = matches.some((match) => match.certain);
+  const pool = matches.filter((match) => match.certain === certain);
+  const cover = Math.max(...pool.map((match) => match.cover));
+  return { items: pool.filter((match) => match.cover === cover).map((match) => match.item), certain };
 }
 
 /** When each line that is sung only once starts, for comparing versions. Simpler and faster than parseLrc. */
@@ -198,35 +265,47 @@ async function searchLrclib(params) {
  * Lyrics as { synced, sure, lines, plain }. When not `sure`, the lines may all be early or
  * late by the same amount, which the listener can correct in the app. `far` allows lines
  * from versions of quite another length, for apps that can do that; others get plain text.
+ * `partial` is there when a site didn't answer, so asking again later may give better lyrics.
  * `video` is the video's ID; `song` and `map` are what the app knows, see videoTiming.js.
  */
 export async function findLyrics(title, channel, duration, { far = false, video, song, map } = {}) {
   const seconds = parseDuration(duration);
-  const timing = readTiming(map, song) ?? (await markedTiming(video, seconds));
-  const target = timing?.length ?? seconds; // the length of the version to look for
-  const videoWords = new Set(wordsOf(`${title} ${cleanArtist(channel)}`));
-  const found = new Map(); // by LRCLIB's id, since searches overlap
   let failure = null;
+  const timing =
+    readTiming(map, song) ??
+    (await markedTiming(video, seconds).catch((error) => {
+      console.error("Video timing failed:", error.message);
+      failure = error;
+      return null;
+    }));
+  const target = timing?.length ?? seconds; // the length of the version to look for
+  const about = readVideo(title, channel);
+  const found = new Map(); // by LRCLIB's id, since searches overlap
+  let songs = { items: [], certain: false };
+  let searchFailed = false;
 
   for (const params of searchesFor(title, channel)) {
     try {
       const results = await searchLrclib(params);
       if (!Array.isArray(results)) continue;
-      results.filter((item) => isSameSong(item, videoWords, seconds) || isSameSong(item, videoWords, target)).forEach((item) => found.set(item.id ?? item, item));
+      results.forEach((item) => found.set(item.id ?? item, item));
+      songs = sameSongs([...found.values()], about, [seconds, target]);
     } catch (error) {
       console.error("Lyrics search failed:", error.message);
       failure = error;
+      searchFailed = true;
       if (error.status === 429) break; // asking on would only make it worse
     }
-    if ([...found.values()].some((item) => item.syncedLyrics && difference(item, target) <= CLOSE)) break;
+    if (songs.certain && songs.items.some((item) => item.syncedLyrics && difference(item, target) <= CLOSE)) break;
   }
 
-  const items = [...found.values()];
+  const { items, certain } = songs;
+  const partial = failure ? { partial: true } : {};
   let best = pickBest(items, seconds, { video: isVideo(title), far });
   if (!best) {
     // Not the same as a song without lyrics: the app tries again, or uses what it has.
-    if (failure) throw new HttpError(503, "The lyrics site didn't answer. Try again in a moment.");
-    return NO_LYRICS;
+    if (searchFailed) throw new HttpError(503, "The lyrics site didn't answer. Try again in a moment.");
+    return { ...NO_LYRICS, ...partial };
   }
   let move = false;
   if (timing) {
@@ -238,5 +317,5 @@ export async function findLyrics(title, channel, duration, { far = false, video,
   let lines = best.synced ? parseLrc(best.item.syncedLyrics) : [];
   if (move) lines = moveLines(lines, timing);
   const plain = best.item.plainLyrics || parseLrc(best.item.syncedLyrics ?? "").map((line) => line.text).join("\n");
-  return { synced: lines.length > 0, sure: best.sure && lines.length > 0, lines, plain };
+  return { synced: lines.length > 0, sure: certain && best.sure && lines.length > 0, lines, plain, ...partial };
 }
