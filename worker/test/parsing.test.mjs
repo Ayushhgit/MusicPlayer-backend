@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { recommend, recommendPrompt } from "../src/ai.js";
 import { toSong } from "../src/library.js";
 import {
-  cleanTitle, findLyrics, parseDuration, parseLrc, pickBest, searchesFor, splitTitle,
+  cleanTitle, findLyrics, parseDuration, parseLrc, pickBest, searchesFor, splitTitle, withoutWordTimes,
 } from "../src/lyrics.js";
 import { romanize } from "../src/romanize.js";
 import { formatDuration, searchSongs } from "../src/search.js";
@@ -27,6 +27,29 @@ test("parses synced lyrics", () => {
     { time: 12.5, text: "Again" },
     { time: 62.5, text: "Again" },
   ]);
+});
+
+test("leaves out when each word is sung, and by whom", () => {
+  const karaoke = [
+    "[ti:Song]",
+    "[01:29.52]v1: <01:29.529>कि <01:30.014>मैं <01:30.373>भी <01:33.941>",
+    "[01:59.56]v2:<01:59.561>to<02:00.393>day <02:00.802>we <02:01.097> go",
+    "[bg: <02:03.10>ooh <02:03.50>ooh]",
+    "[02:05.00][02:15.00]F: <02:05.00>again",
+    "[02:20.00]v1: <02:20.00>",
+    "[02:30.00]Mia: it's <3 and [x]",
+  ].join("\n");
+  assert.deepEqual(parseLrc(withoutWordTimes(karaoke)), [
+    { time: 89.52, text: "कि मैं भी" },
+    { time: 119.56, text: "today we go" },
+    { time: 125, text: "again" },
+    { time: 135, text: "again" },
+    { time: 150, text: "Mia: it's <3 and [x]" },
+  ]);
+  assert.equal(withoutWordTimes("v1: <00:01.00>One <00:02.00>two\nv2: three"), "One two\nthree");
+  const usual = "[00:12.50][01:02.5]F: Again <3\n\n[00:01]  First";
+  assert.equal(withoutWordTimes(usual), usual);
+  assert.equal(withoutWordTimes(null), null);
 });
 
 test("prefers synced lyrics of the right length", () => {
@@ -114,6 +137,19 @@ test("is only sure of lyrics when the artist and the title fit", async (t) => {
     await find("Dua Lipa - Love Again", "Dua Lipa", entry("Love Again", "Someone"), entry("Love Again", "Dua Lipa", 202)),
     ["Love Again by Dua Lipa", true]
   );
+});
+
+test("shows lyrics that are made for karaoke like any others", async (t) => {
+  const item = {
+    id: 1, trackName: "Colors", artistName: "Black Pumas", duration: 200,
+    syncedLyrics: "[00:10.00]v1: <00:10.00>line <00:11.00>one\n[00:20.00]v2: <00:20.00>line <00:21.00>two",
+    plainLyrics: "v1: <00:10.00>line <00:11.00>one\n\n[00:20.00] v2: <00:20.00>line <00:21.00>two",
+  };
+  t.mock.method(globalThis, "fetch", async () => Response.json([item]));
+  const lyrics = await findLyrics("Black Pumas - Colors", "Black Pumas", "3:20");
+  assert.deepEqual(lyrics, {
+    synced: true, sure: true, lines: [{ time: 10, text: "line one" }, { time: 20, text: "line two" }], plain: "line one\n\nline two",
+  });
 });
 
 test("copes when the lyrics site is busy", async (t) => {

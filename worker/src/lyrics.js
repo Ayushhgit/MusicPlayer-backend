@@ -47,6 +47,26 @@ export function splitTitle(title, channel = "") {
   return artist && right.toLowerCase() === artist.toLowerCase() ? [right, left] : [left, right];
 }
 
+/**
+ * Some lyrics also say when each word is sung, and by whom:
+ * "[01:29.52]v1: <01:29.52>Words <01:30.01>like <01:30.37>this". Leaves only the words.
+ */
+export const withoutWordTimes = (text) =>
+  text && /<\d+:\d|^\s*(?:\[[\d:.]+\]\s*)*v\d+:/im.test(text)
+    ? text
+        .split("\n")
+        .map((line) => {
+          const [, stamps, words] = line.match(/^((?:\s*\[\d+:[\d:.]+\])*)(.*)$/s);
+          const timed = /<\d+:\d/.test(words);
+          const sung = words
+            .replace(/^\s*\[bg:(.*)\]\s*$/i, "$1") // the choir
+            .replace(/<\d+:\d+(?:[.:]\d+)?>/g, "")
+            .replace(timed ? /^\s*(?:v\d+|[fmd]):/i : /^\s*v\d+:/i, "");
+          return stamps + sung.replace(/\s+/g, " ").trim();
+        })
+        .join("\n")
+    : text;
+
 /** Parse LRC into time-sorted {time, text} lines. */
 export function parseLrc(text = "") {
   const lines = [];
@@ -250,8 +270,16 @@ const isVideo = (title) => /\b(?:video|m\/?v)\b/i.test(title) && !/\blyrics?\b|\
 
 /** Ask LRCLIB. It refuses bursts, so wait a moment and try once more when it does. */
 async function searchLrclib(params) {
-  const ask = () =>
-    getJson(`https://lrclib.net/api/search?${new URLSearchParams(params)}`, { headers: { "user-agent": "Ayrax/1.0" } });
+  const ask = async () => {
+    const url = `https://lrclib.net/api/search?${new URLSearchParams(params)}`;
+    const results = await getJson(url, { headers: { "user-agent": "Ayrax/1.0" } });
+    if (!Array.isArray(results)) return results;
+    return results.map((item) => ({
+      ...item,
+      syncedLyrics: withoutWordTimes(item.syncedLyrics),
+      plainLyrics: withoutWordTimes(item.plainLyrics)?.replace(/^(?:[^\S\n]*\[\d+:[\d:.]+\])+[^\S\n]*/gm, ""),
+    }));
+  };
   try {
     return await ask();
   } catch (error) {
