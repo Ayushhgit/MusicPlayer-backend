@@ -4,8 +4,9 @@ import { DatabaseSync } from "node:sqlite";
 import { mock, test } from "node:test";
 import { runInNewContext } from "node:vm";
 
+import { makeRooms } from "./rooms.mjs";
 import { approveLogin, readIdToken } from "../src/accounts.js";
-import worker from "../src/index.js";
+import worker, { Devices, Jam } from "../src/index.js";
 
 crypto.subtle.timingSafeEqual ??= (a, b) => Buffer.from(a).equals(Buffer.from(b));
 const migration = (name) => readFileSync(new URL(`../migrations/${name}.sql`, import.meta.url), "utf8");
@@ -60,6 +61,7 @@ function setup() {
   raw.exec("INSERT INTO logins (id, secret_hash, created_at) VALUES ('waiting', 'x', 1)");
   raw.exec(migration("0003_retries"));
   const env = { DB: d1(raw), APP_API_KEY: "key" };
+  const rooms = makeRooms({ Devices, Jam });
   const call = async (method, path, { token, body, headers } = {}) => {
     const response = await worker.fetch(
       new Request(`https://sora.test${path}`, {
@@ -67,8 +69,10 @@ function setup() {
         headers: { "x-api-key": "key", "x-accounts": "1", ...(token && { authorization: `Bearer ${token}` }), ...headers },
         body: body && JSON.stringify(body),
       }),
-      env
+      env,
+      { exports: rooms }
     );
+    if (response.webSocket) return { socket: response.webSocket, status: response.status };
     return { ...(await response.json()), status: response.status };
   };
   const signIn = async (email) => {
@@ -76,7 +80,7 @@ function setup() {
     const { code } = await approveLogin(env.DB, { login: id }, async () => ({ id: `google-${email.toLowerCase()}`, email, name: email }));
     return call("POST", "/auth/finish", { body: { login: id, secret, code } });
   };
-  return { raw, env, call, signIn };
+  return { raw, env, rooms, call, signIn };
 }
 
 test("the owner's songs wait for their email, and nobody else sees them", async () => {
@@ -311,6 +315,49 @@ test("taste comes along, and deleting an account takes everything with it", asyn
     assert.equal(raw.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get().n, 0, table);
   }
   assert.equal((await call("GET", "/playlist", friend)).results.length, 1);
+});
+
+test("live connections are for people who are signed in, each in their own room", async () => {
+  const { call, signIn, rooms } = setup();
+  const live = { headers: { upgrade: "websocket" } };
+  assert.equal((await call("GET", "/live", live)).status, 403);
+  const mia = await signIn("mia@example.com");
+  const leo = await signIn("leo@example.com");
+  assert.equal((await call("GET", "/live", mia)).status, 426);
+  const say = async ({ socket }, message) => {
+    const heard = [];
+    socket.hears = (text) => heard.push(JSON.parse(text));
+    socket.send(JSON.stringify(message));
+    for (let i = 0; i < 9; i++) await new Promise((done) => setImmediate(done));
+    return heard;
+  };
+  const hello = (id) => ({ t: "hello", device: { id, name: id, kind: "phone" } });
+  const phone = await call("GET", "/live", { ...mia, ...live });
+  assert.equal(phone.status, 101);
+  assert.equal((await say(phone, hello("one")))[0].devices.length, 1);
+  assert.equal((await say(await call("GET", "/live", { ...leo, ...live }), hello("two")))[0].devices.length, 1);
+
+  const { code } = await call("POST", "/jams", { ...mia, body: { kind: "jam" } });
+  const path = `/jams/${code}`;
+  assert.equal((await call("GET", path, live)).status, 403);
+  await say(await call("GET", path, { ...mia, ...live }), hello("one"));
+  const heard = await say(await call("GET", path, { ...leo, ...live }), hello("two"));
+  const { people } = heard.find(({ t }) => t === "people");
+  assert.deepEqual(people.map(({ person, mine }) => [person, mine]), [["mia@example.com", false], ["leo@example.com", true]]);
+  assert.equal((await call("GET", "/jams/nonsense!", { ...leo, ...live })).status, 404);
+  const nobody = await say(await call("GET", "/jams/aaaaaaaa", { ...leo, ...live }), hello("two"));
+  assert.deepEqual(nobody, [{ t: "over" }]);
+
+  assert.equal((await call("DELETE", "/account", mia)).status, 200);
+  assert.equal(phone.socket.readyState, 3);
+});
+
+test("an invitation opens the app, or shows the code", async () => {
+  const response = await worker.fetch(new Request("https://sora.test/jam/abcd2345"), {});
+  assert.equal(response.headers.get("content-type"), "text/html; charset=utf-8");
+  const html = await response.text();
+  assert.ok(html.includes("abcd2345"));
+  assert.equal((await worker.fetch(new Request("https://sora.test/jam/ABC"), {})).status, 401);
 });
 
 test("a login link leads to Google and back to this server", async () => {

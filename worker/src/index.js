@@ -2,6 +2,8 @@ import * as accounts from "./accounts.js";
 import { recommend } from "./ai.js";
 import { HttpError } from "./http.js";
 import * as library from "./library.js";
+import { CODE, createJam, forgetDevices, joinDevices, joinJam } from "./live/index.js";
+import { invitePage } from "./live/invitePage.js";
 import { loadTaste, saveListening, saveTaste, stats } from "./listening.js";
 import { findLyrics } from "./lyrics.js";
 import { romanizeLyrics } from "./romanize.js";
@@ -9,6 +11,8 @@ import { searchSongs } from "./search.js";
 import { askGoogle, returnPage } from "./signInPage.js";
 import { readSpotify } from "./spotify.js";
 import { YOUTUBE_CLIENTS } from "./youtube.js";
+
+export { Devices, Jam } from "./live/index.js";
 
 const OK = { status: "ok" };
 const VIDEO = "([\\w-]{11})";
@@ -21,7 +25,7 @@ const required = (params, name, max = 200) => {
 const limitOf = (params, fallback) => Math.min(Math.max(parseInt(params.get("limit")) || fallback, 1), 50);
 
 /**
- * [method, path pattern, handler]. Handlers get { env, db, params, body, request, user } and
+ * [method, path pattern, handler]. Handlers get { env, db, rooms, params, body, request, user } and
  * then the captured path parts, and return a Response or something to send as JSON.
  */
 // For the browser, which has no key.
@@ -29,6 +33,7 @@ const OPEN = [
   ["GET", "/sign-in", ({ params, request }) => askGoogle(params.get("login"), new URL(request.url).origin)],
   ["GET", "/signed-in", () => returnPage()],
   ["POST", "/auth/approve", ({ db, body }) => accounts.approveLogin(db, body)],
+  ["GET", `/jam/${CODE}`, (_, code) => invitePage(code)],
 ];
 
 // For the app, whoever is using it.
@@ -67,7 +72,16 @@ const SHARED = [
 // For someone who is signed in. `user` is their ID.
 const PERSONAL = [
   ["DELETE", "/auth/session", ({ db, request }) => accounts.signOut(db, request).then(() => OK)],
-  ["DELETE", "/account", ({ db, user }) => accounts.deleteAccount(db, user).then(() => OK)],
+  ["DELETE", "/account", async (context) => {
+    await forgetDevices(context); // first, as nobody can ask for it again without the account
+    await accounts.deleteAccount(context.db, context.user);
+    return OK;
+  }],
+
+  // Live connections, see src/live.
+  ["GET", "/live", joinDevices],
+  ["POST", "/jams", createJam],
+  ["GET", `/jams/${CODE}`, joinJam],
 
   ["GET", "/playlist", async ({ db, user }) => ({ results: await library.liked(db, user) })],
   ["POST", "/playlist", ({ db, user, body }) => library.like(db, user, library.toSong(body)).then(() => OK)],
@@ -118,7 +132,7 @@ async function readBody(request) {
   return body;
 }
 
-async function handle(request, env) {
+async function handle(request, env, rooms) {
   const { pathname, searchParams } = new URL(request.url);
   if (pathname === "/" || pathname === "/health") return { name: "Sora", ...OK };
 
@@ -128,7 +142,7 @@ async function handle(request, env) {
     for (const { method, pattern, handler } of routes) {
       const match = method === request.method && pathname.match(pattern);
       if (!match) continue;
-      const context = { env, db, params: searchParams, request, user: await user?.() };
+      const context = { env, db, rooms, params: searchParams, request, user: await user?.() };
       return handler({ ...context, body: await readBody(request) }, ...match.slice(1));
     }
     return undefined;
@@ -153,9 +167,9 @@ async function handle(request, env) {
 }
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, { exports: rooms } = {}) {
     try {
-      const result = await handle(request, env);
+      const result = await handle(request, env, rooms);
       return result instanceof Response ? result : Response.json(result);
     } catch (error) {
       if (error instanceof HttpError) return Response.json({ detail: error.message }, { status: error.status });

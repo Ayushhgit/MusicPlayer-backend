@@ -18,6 +18,15 @@ npx cf d1 query <database id> --sql "UPDATE users SET email = ? WHERE id = 1 AND
 
 Until then, old versions of the app keep working with those songs.
 
+## Live rooms
+
+Devices that are on talk to each other through Durable Objects, over WebSockets. The messages are described at the top of `src/live/devices.js` and `src/live/jam.js`.
+
+- `GET /live`: one room per person, for their own devices. It knows which one plays, tells the others, and passes button presses on. What was played last stays, so any device can go on with it.
+- `POST /jams` makes a jam and returns its code, `GET /jams/<code>` joins it, and `GET /jam/<code>` is the page that an invite link opens. The room has the queue, and says where the song has to be at which moment of its own clock. When everyone loses the connection, as with every deploy, the song goes on, and nobody notices if they are back before it is over. A jam is gone six hours after the last one left.
+
+Rooms never see audio. Everyone gets the songs with their own connection, and only small messages come through here. The rooms sleep between messages, and Cloudflare answers pings without waking them, so one person's devices use almost nothing of the free plan's 100,000 requests a day. `cloudflare.config.ts` has the two classes; they need no migration in D1.
+
 ## When an answer gets lost
 
 Apps send things again when they didn't hear back, and one account may be used on two devices:
